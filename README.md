@@ -43,7 +43,7 @@ Each one is a resource in [main.bicep](main.bicep), except policies, which are s
 | Model provider | Where models live, and how the gateway signs in | Microsoft Foundry |
 | Model | One deployment at that provider | `gpt-5-mini` |
 | Alias | The name apps use | `gpt-5-mini` |
-| Policy | A rule that can block a request | 300 requests a day |
+| Policy | A rule that can block a request | 5 requests a minute, 20,000 tokens a day |
 | API key | Identifies the calling app | `demo-app` |
 
 Providers can also be OpenAI, Anthropic, Amazon Bedrock, Google Vertex AI or any OpenAI-compatible endpoint.
@@ -52,8 +52,8 @@ Providers can also be OpenAI, Anthropic, Amazon Bedrock, Google Vertex AI or any
 
 | Policy | Use it to | When it blocks |
 |---|---|---|
-| Token limit | Stop one app from using all the model's capacity | `429` |
-| Request limit | Cap the number of calls | `429` |
+| Token limit | Stop one app from using all the model's capacity | `429`, or `403` for a daily limit |
+| Request limit | Stop bursts of calls (the period is 5 minutes at most) | `429` |
 | Cost limit | Enforce a budget in dollars, based on estimated spend | `403` |
 | Content safety | Screen for harmful content | `400` |
 | IP filter | Allow or deny networks | `403` |
@@ -101,15 +101,24 @@ KEY=$(az rest --method post --url "$(output apiKeyId)/listSecrets?api-version=20
 curl -i "$URL/default/models/openai/v1/chat/completions" \
   -H "Authorization: Bearer $KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model": "gpt-5-mini", "messages": [{"role": "user", "content": "What does an AI gateway do?"}]}'
+  -d '{"model": "gpt-5-mini", "messages": [{"role": "user", "content": "What does an AI gateway do? Answer in one sentence."}]}'
 ```
 
 If this fails right after deploying, wait a minute for the permissions to take effect and try again.
 
 **3. See the gateway at work**
 
-- **Access:** change the key to `wrong` and call again. You should get a `401`.
-- **Limits:** redeploy with `--parameters requestsPerDay=2` and call a few times. You should get a `429`.
+- **Access:** replace `$KEY` with `wrong` in the call above. You get a `401`.
+- **Limits:** make 10 quick calls. After the first few, `200` turns into `429`. The cut-off isn't exact, so a few more than 5 may get through.
+
+```bash
+for i in {1..10}; do
+  curl -s -o /dev/null -w "%{http_code}\n" "$URL/default/models/openai/v1/chat/completions" \
+    -H "Authorization: Bearer $KEY" \
+    -H "Content-Type: application/json" \
+    -d '{"model": "gpt-5-mini", "messages": [{"role": "user", "content": "Say hi"}]}'
+done
+```
 
 **4. Clean up**
 
@@ -117,7 +126,7 @@ If this fails right after deploying, wait a minute for the permissions to take e
 az group delete --name rg-ai-gw-demo
 ```
 
-The 300-a-day limit keeps this demo under the 10,000 free requests (at most 9,300 a month). It covers only this one model, so be careful if you raise it or add more models.
+The daily token limit keeps model cost to a few cents a day and makes it unlikely that you pass the 10,000 free requests. It isn't a hard cap on requests, and it covers only this one model, so delete the demo when you're done.
 
 ## Learn more
 

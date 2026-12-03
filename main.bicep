@@ -12,9 +12,13 @@ param modelVersion string = '2025-08-07'
 @description('Model capacity, in thousands of tokens per minute. This is a limit, not a reserved cost.')
 param modelCapacity int = 10
 
-@description('Daily request limit shared by all callers. 300 a day is at most 9,300 a month, below the 10,000 free requests.')
+@description('Requests per minute, shared by all callers. Low on purpose, so the limit is easy to see.')
 @minValue(1)
-param requestsPerDay int = 300
+param requestsPerMinute int = 5
+
+@description('Tokens per day, shared by all callers. Keeps model cost and monthly requests low.')
+@minValue(1)
+param tokensPerDay int = 20000
 
 var suffix = take(uniqueString(resourceGroup().id), 6)
 var foundryName = 'aigwdemo${suffix}'
@@ -114,13 +118,21 @@ resource model 'Microsoft.ApiManagement/aigateways/workspaces/modelProviders/mod
       modelName: modelName
       modelVersion: modelVersion
     }
+    // An empty counterKey means one counter shared by all callers.
     policies: [
       {
-        type: 'requestRateLimit'
+        type: 'requestRateLimit' // the period can be 5 minutes at most
         scope: 'resource'
-        count: requestsPerDay
+        count: requestsPerMinute
+        period: 'minute'
+        counterKey: []
+      }
+      {
+        type: 'tokenLimit'
+        scope: 'resource'
+        count: tokensPerDay
         period: 'day'
-        counterKey: [] // one counter shared by all callers
+        counterKey: []
       }
     ]
   }
