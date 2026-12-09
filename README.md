@@ -128,6 +128,10 @@ az group delete --name rg-ai-gw-demo
 
 The daily token limit keeps model cost to a few cents a day and makes it unlikely that you pass the 10,000 free requests. It isn't a hard cap on requests, and it covers only this one model, so delete the demo when you're done.
 
+## Next: agents, A2A and MCP
+
+[a2a-lab](a2a-lab/README.md) adds two agents and an MCP server on Container Apps, and shows which agent traffic goes through the gateway and which doesn't.
+
 ## Learn more
 
 - [Azure AI Gateway overview](https://learn.microsoft.com/en-us/azure/api-management/ai-gateway-overview) (Microsoft Learn)

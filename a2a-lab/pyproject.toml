@@ -1,0 +1,15 @@
+[project]
+name = "a2a-lab"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "pydantic-ai-slim[openai,mcp]>=2.80.0",
+    "a2a-sdk[http-server]>=1.4.1",
+    "mcp>=2.3.0",
+    "azure-identity>=1.27.1",
+    "azure-monitor-opentelemetry>=1.8.12",
+    "fastapi>=0.166.0",
+    "httpx2>=2.18.1",
+    "uvicorn>=0.56.0",
+    "aiohttp>=3.14.5",
+]
