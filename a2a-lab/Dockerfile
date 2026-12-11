@@ -1,4 +1,4 @@
-# One image for all three services; APP_MODULE picks which one runs (mcp_server, orders_agent or concierge_agent).
+# One image for all four apps; APP_MODULE picks which one runs (mcp_server, orders_agent, concierge_agent or test_console).
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 WORKDIR /srv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never

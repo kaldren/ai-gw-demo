@@ -82,8 +82,8 @@ resource environment 'Microsoft.App/managedEnvironments@2025-07-01' = {
 
 // ---------- One identity per app ----------
 
-// Index 0 is the concierge, 1 the orders agent, 2 the MCP server.
-var apps = ['concierge', 'orders', 'mcp']
+// Index 0 is the concierge, 1 the orders agent, 2 the MCP server, 3 the test console.
+var apps = ['concierge', 'orders', 'mcp', 'console']
 
 resource identities 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = [for app in apps: {
   name: 'id-${app}-${suffix}'
@@ -209,6 +209,38 @@ resource conciergeApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps)
   dependsOn: [acrPull, ordersApp]
 }
 
+// A web page that runs each lab case from inside the environment. It calls the services as a fifth party:
+// its own identity has the concierge's MCP rights (policy-tools) and no model rights.
+resource consoleApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps) {
+  name: 'ca-console-${suffix}'
+  location: location
+  identity: { type: 'UserAssigned', userAssignedIdentities: { '${identities[3].id}': {} } }
+  properties: {
+    environmentId: environment.id
+    workloadProfileName: 'Consumption'
+    configuration: appConfig(identities[3].id, registry.properties.loginServer, true, [])
+    template: {
+      containers: [
+        {
+          name: 'test-console'
+          image: image
+          resources: smallSize()
+          env: concat(agentEnv, [
+            { name: 'APP_MODULE', value: 'test_console' }
+            { name: 'AZURE_CLIENT_ID', value: identities[3].properties.clientId }
+            { name: 'CONCIERGE_URL', value: 'https://${conciergeApp!.properties.configuration.ingress.fqdn}' }
+            { name: 'ORDERS_AGENT_URL', value: ordersInternalUrl }
+            { name: 'MCP_DIRECT_URL', value: 'https://${mcpApp!.properties.configuration.ingress.fqdn}/mcp' }
+            { name: 'TOOL_CALLS_PER_MINUTE', value: string(toolCallsPerMinute) }
+          ])
+        }
+      ]
+      scale: cheapScale()
+    }
+  }
+  dependsOn: [acrPull]
+}
+
 // ---------- The gateway: two MCP servers over one backend, and who may call what ----------
 
 #disable-next-line BCP081
@@ -310,6 +342,17 @@ resource policyToolsGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' =
   }
 }
 
+// The test console gets the concierge's MCP rights, so it can show policy-tools allowed and orders-tools denied.
+resource consoleToolsGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployApps) {
+  scope: toolServers[1] // policy-tools
+  name: guid(toolServers[1].id, identities[3].id, gatewayToolsUserRoleId)
+  properties: {
+    principalId: identities[3].properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', gatewayToolsUserRoleId)
+  }
+}
+
 // Optional: lets you run the agents locally with your own sign-in (models and all MCP servers).
 resource developerGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(developerPrincipalId)) {
   scope: workspace
@@ -323,6 +366,7 @@ resource developerGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' = i
 
 output registryName string = registry.name
 output conciergeUrl string = deployApps ? 'https://${conciergeApp!.properties.configuration.ingress.fqdn}' : ''
+output consoleUrl string = deployApps ? 'https://${consoleApp!.properties.configuration.ingress.fqdn}' : ''
 output ordersInternalUrl string = ordersInternalUrl
 output mcpDirectUrl string = deployApps ? 'https://${mcpApp!.properties.configuration.ingress.fqdn}/mcp' : ''
 output ordersToolsEndpoint string = '${gatewayUrl}/default/toolservers/orders-tools/mcp'

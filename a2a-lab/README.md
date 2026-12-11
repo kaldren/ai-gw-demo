@@ -14,6 +14,7 @@ flowchart LR
         concierge["Concierge agent<br/>external ingress"]
         orders["Orders agent<br/>internal ingress"]
         mcp["Shop MCP server"]
+        console["Test console<br/>external ingress"]
     end
 
     subgraph gw["Azure AI Gateway"]
@@ -29,6 +30,8 @@ flowchart LR
     orders -- "Entra token" --> ordersTools
     policyTools & ordersTools -- "backend key" --> mcp
     alias -- "managed identity" --> model[("Foundry<br/>gpt-5-mini")]
+    tester(["You"]) -. "browser" .-> console
+    console -. "runs each case" .-> concierge
 ```
 
 **How a question flows:** a user asks the concierge *"Where is order 1001, and can I still return it?"* The concierge reads the return policy through `policy-tools`. It can't see orders, so it asks the orders agent over A2A. The orders agent calls `shop_get_order` through `orders-tools` and answers. Every model call and tool call passes the gateway, where it is authenticated, limited and logged. The agent-to-agent call doesn't.
@@ -43,7 +46,7 @@ flowchart LR
 | 4 | **The gateway signs in to the MCP server with a shared key** in a header that agents don't have. Calling the MCP server directly returns `401`. `deploy.sh` keeps the key, and `ROTATE_MCP_KEY=1` replaces it. | It's GA and simple, and it makes the gateway the only caller. | Use a managed identity or on-behalf-of auth with an Entra app, and internal ingress once gateway private networking is GA. |
 | 5 | **The MCP server has external ingress.** | The managed gateway runs outside the Container Apps environment. | Use private networking, in preview today. |
 | 6 | **A2A uses protocol v1.0, JSON-RPC, without streaming**, through the official `a2a-sdk`. Tasks are kept in memory. | v1.0 is the GA spec, and JSON-RPC is what API Management and Foundry support. | Use a durable task store. Tasks are lost on restart today. |
-| 7 | **The cheapest compute:** Consumption profile, 0.25 vCPU, scale to zero, one image with three entry points, ACR Basic. | It costs close to nothing when idle. | Separate images and pipelines, and `minReplicas: 1` to avoid cold starts. |
+| 7 | **The cheapest compute:** Consumption profile, 0.25 vCPU, scale to zero, one image with four entry points, ACR Basic. | It costs close to nothing when idle. | Separate images and pipelines, and `minReplicas: 1` to avoid cold starts. |
 | 8 | **Both agents send OpenTelemetry to Application Insights**, including agent runs, model and MCP calls and A2A requests. The trace context crosses the A2A hop. | One trace per user question, across both agents. | Also connect the gateway's telemetry (see AI Gateway lab 13). |
 
 **Stack:** Python 3.13, [Pydantic AI](https://ai.pydantic.dev) for the agents, [`a2a-sdk`](https://github.com/a2aproject/a2a-python) for A2A, the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) for the server. Infrastructure is in [infra.bicep](infra.bicep).
@@ -59,6 +62,25 @@ You need the gateway from the [main guide](../README.md#try-it), the Azure CLI, 
 The script raises the model limits to 30 requests a minute and 200,000 tokens a day, so that one multi-agent question fits. It builds the image in the registry and deploys everything. Role assignments can take a few minutes to apply.
 
 ## Try it
+
+Open the **test console** at the URL in the `consoleUrl` output, and select **Run all cases**. Each case calls the deployed services from inside the environment and shows the expected result, the actual result and the response:
+
+| Case | Expected |
+|---|---|
+| Policy question: the concierge answers with its own tools | `200`, no A2A call |
+| Order question: the concierge asks the orders agent over A2A | `200`, `TASK_STATE_COMPLETED` |
+| The orders agent's card, from inside the environment | `200` |
+| `policy-tools` lists its tools | only the 2 allowed tools |
+| `orders-tools` without the role | `403` |
+| 25 tool calls at once, limit 20 a minute | some `429` |
+| The MCP server directly, without a key or with a wrong one | `401` |
+| The model without *Models User* on the alias | `403` |
+
+The console has its own managed identity, with the concierge's MCP rights (`policy-tools` only) and no model rights. That's how it shows both allowed and denied calls. It also has a box for asking the concierge anything, which shows each A2A hop.
+
+The console can read the orders agent's card, and so could any app in the environment. **Internal ingress is a network boundary, not authentication:** decision 3 is why production needs Entra auth between agents. The console has no sign-in either, and anyone with its URL can spend model tokens, within the gateway's limits.
+
+To check the same cases from your laptop:
 
 ```bash
 out() { az deployment group show -g rg-ai-gw-demo -n a2a-lab --query "properties.outputs.$1.value" -o tsv; }

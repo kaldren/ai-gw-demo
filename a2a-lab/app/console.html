@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A2A lab test console</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #1b1f24; --muted: #5d6673; --line: #e2e5ea;
+    --pass: #1a7f37; --pass-bg: #e6f4ea; --fail: #c62828; --fail-bg: #fdecea; --run: #8a6100; --run-bg: #fff4d6;
+    --accent: #2457c5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111418; --card: #1a1e24; --ink: #e6e8eb; --muted: #9aa3ae; --line: #2c323a;
+      --pass: #5fd47e; --pass-bg: #163322; --fail: #ff7b72; --fail-bg: #3a1a1a; --run: #f0c060; --run-bg: #3a2f12;
+      --accent: #7aa2ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 32px 0 10px; }
+  p.lead { color: var(--muted); margin: 0 0 16px; max-width: 70ch; }
+  .bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 16px 0; }
+  .score { color: var(--muted); }
+  button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .55; cursor: default; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
+  .row { display: flex; gap: 12px; align-items: flex-start; }
+  .row .text { flex: 1; min-width: 0; }
+  .title { font-weight: 600; }
+  .proves { color: var(--muted); font-size: 14px; margin-top: 2px; }
+  .meta { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 14px; margin-top: 8px; }
+  .meta dt { color: var(--muted); }
+  .meta dd { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; overflow-wrap: anywhere; }
+  .badge { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 99px; white-space: nowrap; }
+  .badge.pass { color: var(--pass); background: var(--pass-bg); }
+  .badge.fail { color: var(--fail); background: var(--fail-bg); }
+  .badge.run { color: var(--run); background: var(--run-bg); }
+  .summary { margin-top: 8px; font-size: 14px; }
+  details { margin-top: 8px; font-size: 13px; }
+  summary { cursor: pointer; color: var(--muted); }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; max-height: 360px; font-size: 12px; }
+  textarea { width: 100%; font: inherit; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); resize: vertical; }
+  .hops { margin: 8px 0 0; padding-left: 18px; font-size: 14px; }
+  .targets { font-size: 13px; color: var(--muted); }
+  .targets code { color: var(--ink); overflow-wrap: anywhere; }
+  .answer { white-space: pre-wrap; margin-top: 10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>A2A lab test console</h1>
+  <p class="lead">Each case calls the deployed services from inside the Container Apps environment and checks the result.
+    This console has its own managed identity: on MCP it has the same rights as the concierge (policy-tools only), and it has no model rights.
+    The first run after an idle period is slow, because the apps scale up from zero.</p>
+  <div class="bar">
+    <button class="primary" id="run-all">Run all cases</button>
+    <span class="score" id="score"></span>
+  </div>
+  <div id="cases"></div>
+
+  <h2>Ask the concierge anything</h2>
+  <div class="card">
+    <textarea id="message" rows="2">What did ben@example.com order, and how much is standard shipping to Bulgaria?</textarea>
+    <div class="bar">
+      <button class="primary" id="send">Send</button>
+      <span class="score">Sample data: orders 1001–1003, ana@example.com, ben@example.com, shipping to DE and BG.</span>
+    </div>
+    <div id="chat"></div>
+  </div>
+
+  <h2>Targets</h2>
+  <div class="targets" id="targets"></div>
+</main>
+<script>
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const results = {};
+
+function renderScore() {
+  const done = Object.values(results);
+  const passed = done.filter((r) => r.passed).length;
+  $("#score").textContent = done.length ? `${passed} of ${done.length} passed` : "";
+}
+
+function renderResult(card, r) {
+  const badge = $(".badge", card);
+  badge.className = "badge " + (r.passed ? "pass" : "fail");
+  badge.textContent = r.passed ? "PASS" : "FAIL";
+  $(".actual", card).textContent = `${r.actual} (${(r.ms / 1000).toFixed(1)} s)`;
+  $(".out", card).innerHTML =
+    (r.summary ? `<div class="summary">${esc(r.summary)}</div>` : "") +
+    (r.detail != null ? `<details><summary>Response</summary><pre>${esc(JSON.stringify(r.detail, null, 2))}</pre></details>` : "");
+}
+
+async function runCase(c, card) {
+  const button = $("button", card);
+  button.disabled = true;
+  const badge = $(".badge", card);
+  badge.className = "badge run";
+  badge.textContent = "RUNNING";
+  try {
+    const res = await fetch(`/api/cases/${c.id}`, { method: "POST" });
+    const r = res.ok ? await res.json() : { passed: false, actual: `console error ${res.status}`, ms: 0 };
+    results[c.id] = r;
+    renderResult(card, r);
+  } catch (e) {
+    results[c.id] = { passed: false };
+    renderResult(card, { passed: false, actual: String(e), ms: 0 });
+  }
+  button.disabled = false;
+  renderScore();
+}
+
+async function init() {
+  const { cases, targets } = await (await fetch("/api/cases")).json();
+  const root = $("#cases");
+  let group = null;
+  const cards = [];
+  for (const c of cases) {
+    if (c.group !== group) {
+      group = c.group;
+      root.insertAdjacentHTML("beforeend", `<h2>${esc(group)}</h2>`);
+    }
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <div class="row">
+        <div class="text">
+          <div class="title">${esc(c.title)}</div>
+          <div class="proves">${esc(c.proves)}</div>
+        </div>
+        <span class="badge"></span>
+        <button>Run</button>
+      </div>
+      <dl class="meta"><dt>Expected</dt><dd>${esc(c.expected)}</dd><dt>Actual</dt><dd class="actual">–</dd></dl>
+      <div class="out"></div>`;
+    $("button", card).onclick = () => runCase(c, card);
+    root.appendChild(card);
+    cards.push([c, card]);
+  }
+  $("#run-all").onclick = async (e) => {
+    e.target.disabled = true;
+    for (const [c, card] of cards) await runCase(c, card); // one at a time, so the rate-limit case runs last
+    e.target.disabled = false;
+  };
+  $("#targets").innerHTML = Object.entries(targets).map(([k, v]) => `<div>${esc(k)}: <code>${esc(v)}</code></div>`).join("");
+}
+
+$("#send").onclick = async (e) => {
+  const message = $("#message").value.trim();
+  if (!message) return;
+  e.target.disabled = true;
+  $("#chat").innerHTML = `<div class="summary"><span class="badge run">THINKING</span></div>`;
+  try {
+    const r = await (await fetch("/api/chat", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message }),
+    })).json();
+    const hops = (r.a2a_calls || []).map((h) =>
+      `<li>A2A to <b>${esc(h.to)}</b> (${esc(h.state)}, ${(h.ms / 1000).toFixed(1)} s): “${esc(h.question)}” → ${esc(h.answer)}</li>`).join("");
+    const usage = r.concierge ? `${r.concierge.model_calls} model calls, ${r.concierge.tool_calls} tool calls, ${r.concierge.tokens} tokens` : "";
+    $("#chat").innerHTML =
+      `<div class="summary"><span class="badge ${r.status === 200 ? "pass" : "fail"}">${esc(r.status)}</span>
+         ${esc(usage)} · ${(r.console_ms / 1000).toFixed(1)} s</div>` +
+      `<div class="answer">${esc(r.answer || r.error)}</div>` +
+      (hops ? `<ul class="hops">${hops}</ul>` : `<div class="proves">No A2A calls: the concierge answered with its own tools.</div>`) +
+      `<details><summary>Response</summary><pre>${esc(JSON.stringify(r, null, 2))}</pre></details>`;
+  } catch (err) {
+    $("#chat").innerHTML = `<div class="summary"><span class="badge fail">ERROR</span> ${esc(err)}</div>`;
+  }
+  e.target.disabled = false;
+};
+
+init();
+</script>
+</body>
+</html>
