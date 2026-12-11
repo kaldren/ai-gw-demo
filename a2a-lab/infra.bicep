@@ -1,6 +1,7 @@
 // Two agents and one MCP server on Azure Container Apps, wired to the AI Gateway that ../main.bicep deploys.
-// Deploy it with deploy.sh: a first pass (deployApps=false) creates the registry and identities, the image is
-// built, then a second pass (deployApps=true) creates the apps, the gateway's MCP servers and the role grants.
+// Deploy it with deploy.sh: a first pass (deployApps=false) creates the registry and identities, agent_id.py
+// creates the Entra agent identities, the image is built, then a second pass (deployApps=true) creates the apps,
+// the gateway's MCP servers and the role grants.
 //
 // BCP081 is disabled on the gateway resources because Bicep has no types for them yet.
 
@@ -26,6 +27,9 @@ param mcpBackendKey string = newGuid()
 
 @description('MCP tool calls per minute for each caller identity.')
 param toolCallsPerMinute int = 20
+
+@description('The Entra Agent ID objects that agent_id.py created: blueprint app IDs, agent identity app IDs and object IDs.')
+param agentId object = {}
 
 var suffix = take(uniqueString(resourceGroup().id), 6)
 var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
@@ -80,7 +84,9 @@ resource environment 'Microsoft.App/managedEnvironments@2025-07-01' = {
   }
 }
 
-// ---------- One identity per app ----------
+// ---------- One managed identity per app ----------
+// The agents' managed identities have no gateway roles. They are only the credential of their Entra agent identity
+// blueprint: the agents act as agent identities, and those hold the roles (see the end of this file).
 
 // Index 0 is the concierge, 1 the orders agent, 2 the MCP server, 3 the test console.
 var apps = ['concierge', 'orders', 'mcp', 'console']
@@ -153,7 +159,12 @@ var agentEnv = [
   { name: 'AI_GATEWAY_URL', value: gatewayUrl }
   { name: 'MODEL_ALIAS', value: modelAlias }
   { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
+  { name: 'AZURE_TENANT_ID', value: tenant().tenantId }
 ]
+
+var hasAgentId = !empty(agentId)
+var ordersApiAppId = hasAgentId ? agentId.orders.blueprintAppId : ''
+var ordersApiScope = hasAgentId ? 'api://${ordersApiAppId}/.default' : ''
 
 resource ordersApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps) {
   name: ordersAppName
@@ -173,6 +184,9 @@ resource ordersApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps) {
             { name: 'APP_MODULE', value: 'orders_agent' }
             { name: 'AZURE_CLIENT_ID', value: identities[1].properties.clientId }
             { name: 'PUBLIC_URL', value: ordersInternalUrl } // the URL in its agent card
+            { name: 'AGENT_BLUEPRINT_ID', value: hasAgentId ? agentId.orders.blueprintAppId : '' }
+            { name: 'AGENT_IDENTITIES', value: hasAgentId ? string(agentId.orders.agents) : '' }
+            { name: 'ORDERS_API_AUDIENCE', value: ordersApiAppId } // inbound A2A calls need a token for this API
           ])
         }
       ]
@@ -200,6 +214,9 @@ resource conciergeApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps)
             { name: 'APP_MODULE', value: 'concierge_agent' }
             { name: 'AZURE_CLIENT_ID', value: identities[0].properties.clientId }
             { name: 'ORDERS_AGENT_URL', value: ordersInternalUrl }
+            { name: 'AGENT_BLUEPRINT_ID', value: hasAgentId ? agentId.concierge.blueprintAppId : '' }
+            { name: 'AGENT_IDENTITIES', value: hasAgentId ? string(agentId.concierge.agents) : '' }
+            { name: 'ORDERS_API_SCOPE', value: ordersApiScope }
           ])
         }
       ]
@@ -232,6 +249,7 @@ resource consoleApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps) {
             { name: 'ORDERS_AGENT_URL', value: ordersInternalUrl }
             { name: 'MCP_DIRECT_URL', value: 'https://${mcpApp!.properties.configuration.ingress.fqdn}/mcp' }
             { name: 'TOOL_CALLS_PER_MINUTE', value: string(toolCallsPerMinute) }
+            { name: 'ORDERS_API_SCOPE', value: ordersApiScope }
           ])
         }
       ]
@@ -311,36 +329,44 @@ resource toolServers 'Microsoft.ApiManagement/aigateways/workspaces/toolServers@
   }
 }]
 
-// Least privilege: both agents may call the model alias (identities 0 and 1); each may call one MCP server.
-resource aliasGrants 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for i in range(0, 2): {
+// Least privilege, per agent identity. The same container runs three concierge identities with different rights:
+//   concierge-retail      model, policy-tools (and Orders.Read on the orders agent, an Entra app role: agent_id.py)
+//   concierge-partner     model, policy-tools
+//   concierge-unapproved  nothing: a new agent identity starts with no access
+//   orders-agent          model, orders-tools
+var modelUsers = hasAgentId ? [agentId.objectIds['concierge-retail'], agentId.objectIds['concierge-partner'], agentId.objectIds['orders-agent']] : []
+var policyToolsUsers = hasAgentId ? [agentId.objectIds['concierge-retail'], agentId.objectIds['concierge-partner']] : []
+var ordersToolsUsers = hasAgentId ? [agentId.objectIds['orders-agent']] : []
+
+resource agentModelGrants 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in modelUsers: {
   scope: alias
-  name: guid(alias.id, identities[i].id, gatewayModelsUserRoleId)
+  name: guid(alias.id, principalId, gatewayModelsUserRoleId)
   properties: {
-    principalId: identities[i].properties.principalId
-    principalType: 'ServicePrincipal'
+    principalId: principalId
+    principalType: 'ServicePrincipal' // an agent identity is a service principal
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', gatewayModelsUserRoleId)
   }
 }]
 
-resource ordersToolsGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployApps) {
-  scope: toolServers[0] // orders-tools
-  name: guid(toolServers[0].id, identities[1].id, gatewayToolsUserRoleId)
-  properties: {
-    principalId: identities[1].properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', gatewayToolsUserRoleId)
-  }
-}
-
-resource policyToolsGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployApps) {
+resource agentPolicyToolsGrants 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in policyToolsUsers: if (deployApps) {
   scope: toolServers[1] // policy-tools
-  name: guid(toolServers[1].id, identities[0].id, gatewayToolsUserRoleId)
+  name: guid(toolServers[1].id, principalId, gatewayToolsUserRoleId)
   properties: {
-    principalId: identities[0].properties.principalId
+    principalId: principalId
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', gatewayToolsUserRoleId)
   }
-}
+}]
+
+resource agentOrdersToolsGrants 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in ordersToolsUsers: if (deployApps) {
+  scope: toolServers[0] // orders-tools
+  name: guid(toolServers[0].id, principalId, gatewayToolsUserRoleId)
+  properties: {
+    principalId: principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', gatewayToolsUserRoleId)
+  }
+}]
 
 // The test console gets the concierge's MCP rights, so it can show policy-tools allowed and orders-tools denied.
 resource consoleToolsGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployApps) {
@@ -365,6 +391,8 @@ resource developerGrant 'Microsoft.Authorization/roleAssignments@2022-04-01' = i
 }
 
 output registryName string = registry.name
+output conciergePrincipalId string = identities[0].properties.principalId // agent_id.py trusts these two
+output ordersPrincipalId string = identities[1].properties.principalId
 output conciergeUrl string = deployApps ? 'https://${conciergeApp!.properties.configuration.ingress.fqdn}' : ''
 output consoleUrl string = deployApps ? 'https://${consoleApp!.properties.configuration.ingress.fqdn}' : ''
 output ordersInternalUrl string = ordersInternalUrl

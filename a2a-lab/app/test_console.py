@@ -2,6 +2,7 @@
 
 It runs inside the Container Apps environment with its own managed identity. That identity has the concierge's
 MCP rights (policy-tools only) and no model rights, so the console can show allowed and denied calls side by side.
+It is a plain workload, not an agent: it has no agent identity and no app role on the orders agent.
 """
 
 import asyncio
@@ -16,7 +17,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from app.common import GATEWAY_URL, MODEL_ALIAS, gateway_token, setup_telemetry
+from azure.identity.aio import get_bearer_token_provider
+
+from app.common import GATEWAY_URL, MODEL_ALIAS, credential, gateway_token, setup_telemetry
 
 setup_telemetry("test-console")
 
@@ -24,6 +27,7 @@ CONCIERGE_URL = os.getenv("CONCIERGE_URL", "http://127.0.0.1:8000").rstrip("/")
 ORDERS_AGENT_URL = os.getenv("ORDERS_AGENT_URL", "http://127.0.0.1:8002").rstrip("/")
 MCP_DIRECT_URL = os.getenv("MCP_DIRECT_URL", "http://127.0.0.1:8001/mcp")
 TOOL_CALLS_PER_MINUTE = int(os.getenv("TOOL_CALLS_PER_MINUTE", "20"))
+ORDERS_API_SCOPE = os.getenv("ORDERS_API_SCOPE", "")  # api://<orders blueprint>/.default
 
 POLICY_TOOLS = ["shop_get_shipping_options", "shop_get_return_policy"]
 MCP_HEADERS = {
@@ -32,6 +36,12 @@ MCP_HEADERS = {
     "MCP-Protocol-Version": "2025-06-18",
 }
 TOOLS_LIST = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+SEND_MESSAGE = {  # an A2A v1.0 JSON-RPC call, sent straight to the orders agent
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "SendMessage",
+    "params": {"message": {"messageId": "console-1", "role": "ROLE_USER", "parts": [{"text": "Where is order 1001?"}]}},
+}
 
 http = httpx2.AsyncClient(timeout=180)  # a cold start of two agents plus several model calls
 
@@ -61,8 +71,8 @@ async def as_console(method: str, url: str, **kwargs):
     return await http.request(method, url, headers=headers, **kwargs)
 
 
-async def ask_concierge(message: str) -> tuple[int, dict]:
-    response = await http.post(f"{CONCIERGE_URL}/api/chat", json={"message": message})
+async def ask_concierge(message: str, agent: str | None = None) -> tuple[int, dict]:
+    response = await http.post(f"{CONCIERGE_URL}/api/chat", json={"message": message, "agent": agent})
     body = body_of(response)
     return response.status_code, body if isinstance(body, dict) else {"status": response.status_code, "error": body}
 
@@ -111,6 +121,61 @@ async def agent_card_inside():
         "passed": response.status_code == 200,
         "actual": str(response.status_code),
         "summary": f"{body.get('name')}: skills {', '.join(skills)}" if isinstance(body, dict) else None,
+        "detail": body,
+    }
+
+
+async def token_exchange():
+    response = await http.get(f"{CONCIERGE_URL}/api/agents/concierge-retail/tokens")
+    body = body_of(response)
+    steps = body.get("steps", []) if isinstance(body, dict) else []
+    final = steps[-1]["claims"] if steps else {}
+    return {
+        "passed": len(steps) == 3 and "Orders.Read" in final.get("roles", []),
+        "actual": f"{response.status_code}, {len(steps)} tokens, roles: {', '.join(final.get('roles', [])) or 'none'}",
+        "summary": f"Final token: oid {final.get('oid')} (concierge-retail), aud {final.get('aud')} (the orders blueprint)"
+        if final else body.get("error"),
+        "detail": body,
+    }
+
+
+async def partner_order():
+    _, body = await ask_concierge("Where is order 1001?", agent="concierge-partner")
+    calls = body.get("a2a_calls", [])
+    states = [call.get("state") for call in calls]
+    return {
+        "passed": body.get("status") == 200 and bool(calls) and all(s == "HTTP 403" for s in states),
+        "actual": f"{body.get('status')}, {len(calls)} A2A calls: {', '.join(states) or 'none'}",
+        "summary": body.get("answer") or body.get("error"),
+        "detail": body,
+    }
+
+
+async def unapproved_agent():
+    _, body = await ask_concierge("How much is express shipping to Germany?", agent="concierge-unapproved")
+    return {
+        "passed": body.get("status") == 403,
+        "actual": f"{body.get('status')}, refused by {body.get('refused_by', '-')}",
+        "summary": str(body.get("error"))[:300],
+        "detail": body,
+    }
+
+
+async def a2a_no_token():
+    response = await http.post(ORDERS_AGENT_URL, json=SEND_MESSAGE)
+    return {"passed": response.status_code == 401, "actual": str(response.status_code), "detail": body_of(response)}
+
+
+async def a2a_not_an_agent():
+    if not ORDERS_API_SCOPE:
+        return {"passed": False, "actual": "ORDERS_API_SCOPE isn't set", "detail": None}
+    token = await get_bearer_token_provider(credential, ORDERS_API_SCOPE)()
+    response = await http.post(ORDERS_AGENT_URL, json=SEND_MESSAGE, headers={"Authorization": f"Bearer {token}"})
+    body = body_of(response)
+    return {
+        "passed": response.status_code == 403,
+        "actual": str(response.status_code),
+        "summary": body.get("reason") if isinstance(body, dict) else None,
         "detail": body,
     }
 
@@ -174,9 +239,12 @@ CASES = [
         "proves": "The concierge answers with its own policy-tools through the gateway. It doesn't call the orders agent.",
         "expected": "200, 0 A2A calls",
         "flow": [
-            step("console-concierge", "The console sends the question to the concierge's /api/chat, as a user would."),
-            step("concierge-alias", "The concierge calls the model alias with its managed identity's Entra token. "
-                 "The gateway checks Models User on the alias and counts the call against the limits."),
+            step("console-concierge", "The console sends the question to the concierge's /api/chat, as a user would. "
+                 "The concierge acts as its agent identity concierge-retail."),
+            step("concierge-entra", "Token exchange: the container's managed identity proves it may act as the blueprint, "
+                 "the blueprint asks for concierge-retail (fmi_path), and Entra issues a token whose oid is that agent identity."),
+            step("concierge-alias", "The concierge calls the model alias with that token. The gateway checks that "
+                 "concierge-retail holds Models User on the alias, and counts the call against its limits."),
             step("alias-foundry", "The gateway calls the Foundry deployment with its own managed identity. "
                  "The agent never holds a model key."),
             step("concierge-policy", "The model asks for a tool, so the concierge calls shop_get_shipping_options on policy-tools. "
@@ -195,14 +263,19 @@ CASES = [
         "The orders agent reads the order through orders-tools.",
         "expected": "200, 1 or more A2A calls: TASK_STATE_COMPLETED",
         "flow": [
-            step("console-concierge", "The console sends the question to the concierge."),
+            step("console-concierge", "The console sends the question to the concierge, which acts as concierge-retail."),
+            step("concierge-entra", "Token exchange for concierge-retail: managed identity, then blueprint, then agent identity."),
             step("concierge-alias", "The model sees that the question is about an order, which the concierge can't look up."),
             step("concierge-policy", "The concierge reads the return policy through policy-tools."),
             step("policy-mcp", "The gateway calls the MCP server with the backend key."),
-            step("concierge-orders", "The concierge sends an A2A message (JSON-RPC SendMessage) to the orders agent's internal URL. "
+            step("concierge-entra", "A second token, for the orders agent's API (api://<orders blueprint>). Entra puts the "
+                 "app role granted to concierge-retail in it: roles = Orders.Read."),
+            step("concierge-orders", "The concierge sends an A2A message (JSON-RPC SendMessage) with that bearer token to the "
+                 "orders agent's internal URL. The orders agent checks the signature, issuer, audience and the Orders.Read role. "
                  "This hop doesn't go through the gateway: AI Gateway has no A2A support."),
-            step("orders-alias", "The orders agent calls the model with its own identity, so the gateway counts it separately."),
-            step("orders-otools", "It calls shop_get_order on orders-tools, the only MCP server its identity may use."),
+            step("orders-entra", "The orders agent does its own token exchange, as its agent identity orders-agent."),
+            step("orders-alias", "It calls the model as orders-agent, so the gateway counts it separately."),
+            step("orders-otools", "It calls shop_get_order on orders-tools, the only MCP server orders-agent may use."),
             step("otools-mcp", "The gateway calls the MCP server with the backend key. The orders agent completes the A2A task "
                  "and returns its answer as an artifact."),
             step("concierge-alias", "The concierge gives that answer to the model, which writes the reply."),
@@ -213,14 +286,93 @@ CASES = [
         "id": "agent-card-inside",
         "group": "A2A",
         "title": "The orders agent's card, from inside the environment",
-        "proves": "Any app in the environment can read the card and call the agent: internal ingress is a network "
-        "boundary, not authentication. From the internet the same URL returns 404.",
+        "proves": "Any app in the environment can read the card: it is public on purpose, so callers can learn how to "
+        "call the agent. It declares an Entra bearer token. Sending a message needs that token (see Entra Agent ID). "
+        "From the internet the same URL returns 404, because ingress is internal.",
         "expected": "200",
         "flow": [
-            step("console-orders", "GET /.well-known/agent-card.json on the orders agent's internal URL. It works because the "
-                 "console runs in the same environment, and nothing checks who is calling. In production, add Entra auth here."),
+            step("console-orders", "GET /.well-known/agent-card.json on the orders agent's internal URL. The card lists the "
+                 "agent's skills and its security scheme: a bearer token for the orders agent's API, with the Orders.Read role."),
         ],
         "run": agent_card_inside,
+    },
+    {
+        "id": "token-exchange",
+        "group": "Entra Agent ID",
+        "title": "Inside the token exchange of an agent identity",
+        "proves": "The concierge runs the three steps for concierge-retail and returns each token's claims (never the "
+        "tokens). No secret is involved: the blueprint trusts the container's managed identity.",
+        "expected": "200, 3 tokens, roles: Orders.Read",
+        "flow": [
+            step("console-concierge", "The console asks the concierge to explain the token exchange for concierge-retail."),
+            step("concierge-entra", "Step 0: the container's managed identity gets a token for api://AzureADTokenExchange. "
+                 "It proves which workload is running, nothing more: the managed identity has no gateway roles."),
+            step("concierge-entra", "Step 1: the blueprint 'a2a-lab concierge' presents that token (its federated credential "
+                 "trusts this managed identity) and asks for an exchange token with fmi_path = concierge-retail's app ID."),
+            step("concierge-entra", "Step 2: concierge-retail presents the exchange token and asks for the orders agent's API. "
+                 "The access token has oid = concierge-retail, xms_par_app_azp = the blueprint, and roles = Orders.Read."),
+        ],
+        "run": token_exchange,
+    },
+    {
+        "id": "partner-order",
+        "group": "Entra Agent ID",
+        "title": "Same code, other agent identity: concierge-partner asks about an order",
+        "proves": "concierge-partner comes from the same blueprint and runs in the same container. It may use the model "
+        "and policy-tools, but it has no Orders.Read app role, so the orders agent refuses it.",
+        "expected": "200, 1 or more A2A calls: HTTP 403",
+        "flow": [
+            step("console-concierge", "The console sends an order question to the concierge, as concierge-partner."),
+            step("concierge-entra", "Token exchange for concierge-partner. Same blueprint, same managed identity, another oid."),
+            step("concierge-alias", "concierge-partner holds Models User, so the model call goes through."),
+            step("concierge-entra", "A token for the orders agent's API. Entra issues it, but with no roles claim: nothing was "
+                 "granted. Entra doesn't block the request; the API has to check."),
+            step("concierge-orders", "The A2A call carries the token. The orders agent finds no Orders.Read role and returns 403 "
+                 "before any model or tool call. The concierge tells the user it isn't allowed to look up orders.", deny=True),
+        ],
+        "run": partner_order,
+    },
+    {
+        "id": "unapproved-agent",
+        "group": "Entra Agent ID",
+        "title": "A new agent identity has no access",
+        "proves": "concierge-unapproved exists and gets tokens, but holds no Azure role. The gateway refuses it. "
+        "Creating an agent identity grants nothing.",
+        "expected": "403",
+        "flow": [
+            step("console-concierge", "The console sends a shipping question to the concierge, as concierge-unapproved."),
+            step("concierge-entra", "Entra issues a token: a valid agent identity always gets one. Authorization happens later."),
+            step("concierge-policy", "The agent lists its MCP tools before the first model call. concierge-unapproved has no "
+                 "Tools User role on policy-tools, so the gateway returns 403.", deny=True),
+        ],
+        "run": unapproved_agent,
+    },
+    {
+        "id": "a2a-no-token",
+        "group": "Entra Agent ID",
+        "title": "An A2A message without a token",
+        "proves": "Internal ingress lets the console reach the orders agent, but the agent needs an Entra token.",
+        "expected": "401",
+        "flow": [
+            step("console-orders", "SendMessage straight to the orders agent, with no Authorization header. It returns 401 "
+                 "with WWW-Authenticate: Bearer, before the agent runs.", deny=True),
+        ],
+        "run": a2a_no_token,
+    },
+    {
+        "id": "a2a-not-an-agent",
+        "group": "Entra Agent ID",
+        "title": "A valid Entra token isn't enough",
+        "proves": "The console gets a real token for the orders agent's API with its managed identity. The signature, "
+        "issuer and audience are right, but it has no Orders.Read role, so the orders agent refuses it.",
+        "expected": "403",
+        "flow": [
+            step("console-entra", "The console's managed identity asks Entra for a token for api://<orders blueprint>. Any "
+                 "identity in the tenant can get one, because the API doesn't require assignment."),
+            step("console-orders", "SendMessage with that token. It passes signature, issuer and audience checks, then fails "
+                 "the role check: 403.", deny=True),
+        ],
+        "run": a2a_not_an_agent,
     },
     {
         "id": "tools-allowed",
@@ -321,8 +473,19 @@ async def list_cases():
             "Orders agent (internal)": ORDERS_AGENT_URL,
             "MCP server (direct)": MCP_DIRECT_URL,
             "AI Gateway": GATEWAY_URL,
+            "Orders agent's API": ORDERS_API_SCOPE.removesuffix("/.default") or "(not set)",
         },
     }
+
+
+@app.get("/api/agents")
+async def agents():
+    """The agent identities the concierge can act as, for the chat's picker."""
+    try:
+        response = await http.get(f"{CONCIERGE_URL}/api/agents")
+        return response.json()
+    except (httpx2.HTTPError, ValueError):
+        return {"default": None, "agents": {}}
 
 
 @app.post("/api/cases/{case_id}")
@@ -341,13 +504,14 @@ async def run_case(case_id: str):
 
 class ChatRequest(BaseModel):
     message: str
+    agent: str | None = None
 
 
 @app.post("/api/chat")
 async def chat(request: ChatRequest):
     started = time.perf_counter()
     try:
-        _, body = await ask_concierge(request.message)
+        _, body = await ask_concierge(request.message, request.agent)
     except httpx2.HTTPError as error:
         body = {"status": 502, "error": f"{type(error).__name__}: {error}"}
     body["console_ms"] = round((time.perf_counter() - started) * 1000)

@@ -22,6 +22,7 @@ dependencies = [
     { name = "httpx2" },
     { name = "mcp" },
     { name = "pydantic-ai-slim", extra = ["mcp", "openai"] },
+    { name = "pyjwt", extra = ["crypto"] },
     { name = "uvicorn" },
 ]
 
@@ -35,6 +36,7 @@ requires-dist = [
     { name = "httpx2", specifier = ">=2.18.1" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "pydantic-ai-slim", extras = ["openai", "mcp"], specifier = ">=2.80.0" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10" },
     { name = "uvicorn", specifier = ">=0.56.0" },
 ]
 

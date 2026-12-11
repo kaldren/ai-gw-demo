@@ -9,13 +9,13 @@
   :root {
     --bg: #f6f7f9; --card: #fff; --ink: #1b1f24; --muted: #5d6673; --line: #e2e5ea; --box: #fbfcfd;
     --pass: #1a7f37; --pass-bg: #e6f4ea; --fail: #c62828; --fail-bg: #fdecea; --run: #8a6100; --run-bg: #fff4d6;
-    --accent: #2457c5; --model: #7b3fe4; --mcp: #00897b; --a2a: #e8710a; --backend: #6b7b8c; --test: #2457c5;
+    --accent: #2457c5; --model: #7b3fe4; --mcp: #00897b; --a2a: #e8710a; --backend: #6b7b8c; --test: #2457c5; --identity: #c2185b;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #111418; --card: #1a1e24; --ink: #e6e8eb; --muted: #9aa3ae; --line: #2c323a; --box: #151920;
       --pass: #5fd47e; --pass-bg: #163322; --fail: #ff7b72; --fail-bg: #3a1a1a; --run: #f0c060; --run-bg: #3a2f12;
-      --accent: #7aa2ff; --model: #b18cff; --mcp: #3fd0bd; --a2a: #ffa057; --backend: #93a4b6; --test: #7aa2ff;
+      --accent: #7aa2ff; --model: #b18cff; --mcp: #3fd0bd; --a2a: #ffa057; --backend: #93a4b6; --test: #7aa2ff; --identity: #f48fb1;
     }
   }
   * { box-sizing: border-box; }
@@ -25,7 +25,7 @@
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 26px 0 10px; }
   p { margin: 0; }
   .lead { color: var(--muted); max-width: 90ch; }
-  .why { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 18px 0 6px; }
+  .why { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 18px 0 6px; }
   .why .card { border-top: 4px solid var(--c); }
   .why b { display: block; margin-bottom: 4px; }
   .why p { color: var(--muted); font-size: 14px; }
@@ -56,6 +56,7 @@
   details { margin-top: 8px; font-size: 13px; }
   summary { cursor: pointer; color: var(--muted); }
   pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; max-height: 320px; font-size: 12px; }
+  select { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 8px; padding: 4px 8px; }
   textarea { width: 100%; font: inherit; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); resize: vertical; }
   .answer { white-space: pre-wrap; margin-top: 8px; }
   .targets { font-size: 13px; color: var(--muted); }
@@ -100,13 +101,13 @@
 <body>
 <main>
   <h1>A2A lab test console</h1>
-  <p class="lead">Two agents and an MCP server on Azure Container Apps, with Azure AI Gateway in front of the model and the tools.
+  <p class="lead">Two agents and an MCP server on Azure Container Apps, with Azure AI Gateway in front of the model and the tools. Each agent acts as a Microsoft Entra agent identity.
     Pick a case to see the path its calls take, then run it against the deployed services. The first run after an idle period is slow, because the apps scale up from zero.</p>
 
   <div class="why">
     <div class="card" style="--c: var(--model)">
       <b>Model calls go through AI Gateway</b>
-      <p>Each agent signs in with its own managed identity and calls an alias, not a deployment. The gateway checks the role on the alias, counts limits per caller and holds the Foundry credentials.</p>
+      <p>Each agent calls an alias, not a deployment, with its agent identity's token. The gateway checks the role on the alias, counts limits per agent identity and holds the Foundry credentials.</p>
     </div>
     <div class="card" style="--c: var(--mcp)">
       <b>MCP tool calls go through AI Gateway</b>
@@ -114,7 +115,11 @@
     </div>
     <div class="card" style="--c: var(--a2a)">
       <b>A2A goes direct, agent to agent</b>
-      <p>AI Gateway doesn't support A2A, and inside one workload a gateway hop adds latency but little control. To publish an agent to other teams, use API Management's A2A agent API.</p>
+      <p>AI Gateway doesn't support A2A, and inside one workload a gateway hop adds latency but little control. The orders agent checks the caller's Entra token itself. To publish an agent to other teams, use API Management's A2A agent API.</p>
+    </div>
+    <div class="card" style="--c: var(--identity)">
+      <b>Each agent is an Entra agent identity</b>
+      <p>The container's managed identity is only the credential of a blueprint. The agent identity holds the rights: Azure roles on the gateway, an app role on the orders agent. One blueprint, three concierge identities, three sets of rights.</p>
     </div>
   </div>
 
@@ -131,6 +136,7 @@
         <textarea id="message" rows="2">What did ben@example.com order, and how much is standard shipping to Bulgaria?</textarea>
         <div class="bar">
           <button class="primary" id="send">Send</button>
+          <label class="muted">Run as <select id="agent"></select></label>
           <span class="muted">Sample data: orders 1001–1003, ana@example.com, ben@example.com, shipping to DE and BG.</span>
         </div>
         <div id="chat"></div>
@@ -148,6 +154,7 @@
           <span style="--c: var(--mcp)">MCP tool call</span>
           <span style="--c: var(--a2a)">A2A</span>
           <span style="--c: var(--backend)">Gateway to MCP backend</span>
+          <span style="--c: var(--identity)">Entra token</span>
           <span style="--c: var(--test)">Test call</span>
           <span style="--c: var(--fail)">Refused</span>
         </div>
@@ -173,13 +180,14 @@ const ZONES = [
 const NODES = {
   you: { x: 10, y: 70, w: 80, h: 56, label: ["You", "browser"] },
   console: { x: 130, y: 70, w: 140, h: 56, label: ["Test console", "external ingress"] },
-  concierge: { x: 345, y: 70, w: 150, h: 56, label: ["Concierge agent", "external ingress"] },
-  orders: { x: 565, y: 70, w: 150, h: 56, label: ["Orders agent", "internal ingress"] },
+  concierge: { x: 345, y: 70, w: 150, h: 56, label: ["Concierge agent", "3 agent identities"] },
+  orders: { x: 565, y: 70, w: 150, h: 56, label: ["Orders agent", "needs Orders.Read"] },
   mcp: { x: 805, y: 70, w: 150, h: 56, label: ["Shop MCP server", "4 tools, needs key"] },
   policy: { x: 305, y: 255, w: 150, h: 50, label: ["MCP: policy-tools", "2 tools allowed"] },
   otools: { x: 625, y: 255, w: 150, h: 50, label: ["MCP: orders-tools", "2 tools allowed"] },
   alias: { x: 465, y: 330, w: 150, h: 50, label: ["Model alias", "gpt-5-mini"] },
   foundry: { x: 825, y: 330, w: 130, h: 50, label: ["Foundry", "gpt-5-mini"] },
+  entra: { x: 15, y: 235, w: 165, h: 56, label: ["Microsoft Entra ID", "agent identities"] },
 };
 // Edge ids are "<from>-<to>", matching the steps that the server sends.
 const EDGES = {
@@ -193,13 +201,16 @@ const EDGES = {
   "otools-mcp": { d: "M740,255 L860,126", kind: "backend" },
   "policy-mcp": { d: "M380,305 L380,412 L972,412 L972,98 L955,98", kind: "backend", label: [680, 430, "backend key"] },
   "alias-foundry": { d: "M615,355 L825,355", kind: "model", label: [720, 340, "managed identity"] },
+  "concierge-entra": { d: "M360,126 L360,172 L95,172 L95,235", kind: "identity", label: [305, 166, "token exchange"] },
+  "orders-entra": { d: "M590,126 L590,190 L135,190 L135,235", kind: "identity", badgeAt: 0.08 }, // badge near the orders agent, clear of the crossings
+  "console-entra": { d: "M160,126 L160,235", kind: "test", hidden: true },
   "console-orders": { d: "M200,70 C200,34 640,34 640,70", kind: "test", hidden: true },
   "console-mcp": { d: "M200,70 C200,24 880,24 880,70", kind: "test", hidden: true },
   "console-policy": { d: "M200,126 L200,280 L305,280", kind: "test", hidden: true },
   "console-alias": { d: "M200,126 L200,355 L465,355", kind: "test", hidden: true },
   "console-otools": { d: "M200,126 L200,200 L700,200 L700,255", kind: "test", hidden: true },
 };
-const KIND_LABEL = { model: "Model", mcp: "MCP", a2a: "A2A", backend: "Backend", test: "Test" };
+const KIND_LABEL = { model: "Model", mcp: "MCP", a2a: "A2A", backend: "Backend", test: "Test", identity: "Entra" };
 const color = (kind) => `var(--${kind})`;
 
 function el(tag, attrs, parent) {
@@ -263,7 +274,7 @@ function lightStep(step, index, numbers) {
   (numbers[step.edge] ||= []).push(index + 1);
   const existing = numLayer.querySelector(`[data-edge="${step.edge}"]`);
   if (existing) existing.remove();
-  const point = path.getPointAtLength(path.getTotalLength() * 0.5);
+  const point = path.getPointAtLength(path.getTotalLength() * (EDGES[step.edge].badgeAt ?? 0.5));
   const label = numbers[step.edge].join(",");
   const g = el("g", { class: "num", "data-edge": step.edge }, numLayer);
   el("circle", { cx: point.x, cy: point.y, r: 8 + 3.5 * Math.max(0, label.length - 1), fill: color(kind) }, g);
@@ -398,29 +409,42 @@ async function init() {
   };
   $("#targets").innerHTML = Object.entries(targets).map(([k, v]) => `<div>${esc(k)}: <code>${esc(v)}</code></div>`).join("");
   select(cases[1], cards[1][1]); // start with the order question, which shows every kind of traffic
+  const { default: chosen, agents } = await (await fetch("/api/agents")).json();
+  $("#agent").innerHTML = Object.keys(agents).map((n) => `<option${n === chosen ? " selected" : ""}>${esc(n)}</option>`).join("")
+    || `<option value="">default</option>`;
 }
 
 // ---------- Free chat: the flow is built from what the concierge reports ----------
 
 function chatFlow(r) {
-  const steps = [{ edge: "console-concierge", text: "The console sends your question to the concierge." }];
+  const who = r.agent?.name || "the concierge";
+  const steps = [{ edge: "console-concierge", text: `The console sends your question to the concierge, which acts as ${who}.` }];
+  if (r.agent?.app_id) steps.push({ edge: "concierge-entra", text: `Token exchange for ${who}: managed identity, then blueprint, then agent identity.` });
   if (r.status !== 200) {
-    steps.push({ edge: "concierge-alias", text: `The gateway refused the concierge's model call with ${r.status}.`, deny: true });
+    const edge = r.refused_by === "policy-tools" ? "concierge-policy" : "concierge-alias";
+    steps.push({ edge, text: `The gateway refused ${who}'s call to ${r.refused_by || "the model alias"} with ${r.status}: it holds no Azure role there.`, deny: true });
     return steps;
   }
   const c = r.concierge || {};
   const a2a = r.a2a_calls || [];
   const policyCalls = Math.max(0, (c.tool_calls || 0) - a2a.length);
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-  steps.push({ edge: "concierge-alias", text: `The concierge made ${plural(c.model_calls, "model call")} through the alias with its own Entra token, ${c.tokens} tokens in all.` });
+  steps.push({ edge: "concierge-alias", text: `${who} made ${plural(c.model_calls, "model call")} through the alias, ${c.tokens} tokens in all.` });
   steps.push({ edge: "alias-foundry", text: "The gateway forwarded each one to Foundry with its managed identity." });
   if (policyCalls) {
     steps.push({ edge: "concierge-policy", text: `It made ${plural(policyCalls, "tool call")} on policy-tools.` });
     steps.push({ edge: "policy-mcp", text: "The gateway called the MCP server with the backend key." });
   }
   for (const h of a2a) {
-    steps.push({ edge: "concierge-orders", text: `A2A to the orders agent, ${h.state} in ${(h.ms / 1000).toFixed(1)} s. It asked: “${h.question}”` });
-    steps.push({ edge: "orders-alias", text: "The orders agent called the model with its own identity." });
+    const roles = h.token ? (h.token.roles.length ? h.token.roles.join(", ") : "none") : null;
+    if (roles !== null) steps.push({ edge: "concierge-entra", text: `A token for the orders agent's API, as ${who}. App roles in it: ${roles}.` });
+    if (h.state.startsWith("HTTP")) {
+      steps.push({ edge: "concierge-orders", text: `A2A to the orders agent: refused with ${h.state.slice(5)}, before it ran. It asked: “${h.question}”`, deny: true });
+      continue;
+    }
+    steps.push({ edge: "concierge-orders", text: `A2A to the orders agent with that token, ${h.state} in ${(h.ms / 1000).toFixed(1)} s. It asked: “${h.question}”` });
+    steps.push({ edge: "orders-entra", text: "The orders agent checked the token's Orders.Read role, then did its own token exchange as orders-agent." });
+    steps.push({ edge: "orders-alias", text: "It called the model as orders-agent." });
     steps.push({ edge: "orders-otools", text: "It looked the data up through orders-tools." });
     steps.push({ edge: "otools-mcp", text: `The gateway called the MCP server. The orders agent answered: “${h.answer}”` });
   }
@@ -440,7 +464,7 @@ $("#send").onclick = async (e) => {
   $("#chat").innerHTML = `<div class="summary"><span class="badge run">THINKING</span></div>`;
   try {
     const r = await (await fetch("/api/chat", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, agent: $("#agent").value || null }),
     })).json();
     const usage = r.concierge ? `${r.concierge.model_calls} model calls, ${r.concierge.tool_calls} tool calls, ${r.concierge.tokens} tokens` : "";
     $("#chat").innerHTML =
