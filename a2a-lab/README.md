@@ -36,6 +36,41 @@ flowchart LR
 
 **How a question flows:** a user asks the concierge *"Where is order 1001, and can I still return it?"* The concierge reads the return policy through `policy-tools`. It can't see orders, so it asks the orders agent over A2A. The orders agent calls `shop_get_order` through `orders-tools` and answers. Every model call and tool call passes the gateway, where it is authenticated, limited and logged. The agent-to-agent call doesn't.
 
+## AI Gateway, API Management or a direct call?
+
+Choose by the kind of traffic, not by product. Most agent solutions use more than one.
+
+| Traffic | Use | Because | Use something else when |
+|---|---|---|---|
+| App or agent to a model | **AI Gateway** | Aliases decouple apps from deployments. Each caller gets its own Entra role and token, cost and request limits. The gateway holds the provider credentials. | You need routes it doesn't publish (it serves chat completions, responses, embeddings and messages), translation between API formats, semantic caching or custom policy logic: use **API Management**. |
+| Agent to MCP tools | **AI Gateway** | It publishes remote MCP servers, OpenAPI APIs and connectors as gateway MCP servers, each with its own allowList and role. | You need policies on single tools or request transformation: use **API Management**. |
+| Agent to agent, inside one workload | **Direct call, with Entra auth** | AI Gateway has no A2A support yet. When one team owns both agents, a gateway hop adds latency but little control. | Other teams start calling the agent. |
+| An agent offered to other teams or partners | **API Management**, as an *A2A agent API* | Subscriptions and products, policies, an agent card rewritten to the gateway's host, and traces with `gen_ai.agent.*` attributes. JSON-RPC only, and not in the Consumption tier. | AI Gateway adds A2A. Microsoft says agent APIs "stay on API Management for now". |
+| An agent hosted in Foundry Agent Service | **Foundry's own A2A endpoint** | Foundry checks the caller's Entra role itself. A2A v1.0 is JSON-RPC only there. | You want the same products and policies as your other APIs: put API Management in front. |
+| Business REST APIs | **API Management** | Full API lifecycle: products, developer portal, versions and transformation. | |
+
+```mermaid
+flowchart TD
+    q{"What is the call?"}
+    q -- "model inference" --> fit{"Built-in routes and<br/>policies enough?"}
+    fit -- "yes" --> aigw["AI Gateway"]
+    fit -- "no: format translation,<br/>caching, custom policies" --> apim["API Management"]
+    q -- "MCP tools" --> aigw
+    q -- "agent to agent" --> who{"Who calls the agent?"}
+    who -- "the same team" --> direct["Direct call<br/>+ Entra auth"]
+    who -- "other teams or partners" --> a2a["API Management<br/>A2A agent API"]
+    q -- "business API" --> apim
+```
+
+**Rules of thumb:**
+
+- **One app calling one model doesn't need a gateway yet.** A gateway pays off when several teams, models or agents share the same rules.
+- **Use both products side by side.** AI traffic goes through AI Gateway, and APIs and published agents go through API Management. Microsoft positions them as complementary, and AI Gateway gets new AI features first.
+- **A direct call still needs identity.** Internal ingress is a network boundary, not authentication. The test console shows that any app in the environment can call the orders agent.
+- **Every gateway is a critical dependency.** If it's down, so is every agent behind it. Plan for that.
+
+Sources: [AI Gateway and API Management](https://learn.microsoft.com/azure/ai-gateway/compare-api-management-service), [workload constraints when moving to AI Gateway](https://learn.microsoft.com/azure/ai-gateway/migrate-api-management#workload-specific-considerations), [A2A agent API in API Management](https://learn.microsoft.com/azure/api-management/agent-to-agent-api) and [incoming A2A on a Foundry agent](https://learn.microsoft.com/azure/foundry/agents/how-to/enable-agent-to-agent-endpoint).
+
 ## Decisions
 
 | # | Decision | Why | For production |
@@ -63,7 +98,7 @@ The script raises the model limits to 30 requests a minute and 200,000 tokens a 
 
 ## Try it
 
-Open the **test console** at the URL in the `consoleUrl` output, and select **Run all cases**. Each case calls the deployed services from inside the environment and shows the expected result, the actual result and the response:
+Open the **test console** at the URL in the `consoleUrl` output. Select a case to see its path on the architecture diagram, step by step, with each kind of traffic in its own color. Then run it, or select **Run all cases**. Each case calls the deployed services from inside the environment and shows the expected result, the actual result and the response:
 
 | Case | Expected |
 |---|---|
@@ -76,7 +111,7 @@ Open the **test console** at the URL in the `consoleUrl` output, and select **Ru
 | The MCP server directly, without a key or with a wrong one | `401` |
 | The model without *Models User* on the alias | `403` |
 
-The console has its own managed identity, with the concierge's MCP rights (`policy-tools` only) and no model rights. That's how it shows both allowed and denied calls. It also has a box for asking the concierge anything, which shows each A2A hop.
+The console has its own managed identity, with the concierge's MCP rights (`policy-tools` only) and no model rights. That's how it shows both allowed and denied calls. It also has a box for asking the concierge anything. The diagram then shows the path that answer really took, built from the model calls, tool calls and A2A hops that the concierge reports.
 
 The console can read the orders agent's card, and so could any app in the environment. **Internal ingress is a network boundary, not authentication:** decision 3 is why production needs Entra auth between agents. The console has no sign-in either, and anyone with its URL can spend model tokens, within the gateway's limits.
 
