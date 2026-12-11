@@ -4,82 +4,315 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>A2A lab test console</title>
+<link rel="icon" href="data:,">
 <style>
   :root {
-    --bg: #f6f7f9; --card: #fff; --ink: #1b1f24; --muted: #5d6673; --line: #e2e5ea;
+    --bg: #f6f7f9; --card: #fff; --ink: #1b1f24; --muted: #5d6673; --line: #e2e5ea; --box: #fbfcfd;
     --pass: #1a7f37; --pass-bg: #e6f4ea; --fail: #c62828; --fail-bg: #fdecea; --run: #8a6100; --run-bg: #fff4d6;
-    --accent: #2457c5;
+    --accent: #2457c5; --model: #7b3fe4; --mcp: #00897b; --a2a: #e8710a; --backend: #6b7b8c; --test: #2457c5;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #111418; --card: #1a1e24; --ink: #e6e8eb; --muted: #9aa3ae; --line: #2c323a;
+      --bg: #111418; --card: #1a1e24; --ink: #e6e8eb; --muted: #9aa3ae; --line: #2c323a; --box: #151920;
       --pass: #5fd47e; --pass-bg: #163322; --fail: #ff7b72; --fail-bg: #3a1a1a; --run: #f0c060; --run-bg: #3a2f12;
-      --accent: #7aa2ff;
+      --accent: #7aa2ff; --model: #b18cff; --mcp: #3fd0bd; --a2a: #ffa057; --backend: #93a4b6; --test: #7aa2ff;
     }
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
-  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+  main { max-width: 1440px; margin: 0 auto; padding: 28px 20px 64px; }
   h1 { font-size: 24px; margin: 0 0 4px; }
-  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 32px 0 10px; }
-  p.lead { color: var(--muted); margin: 0 0 16px; max-width: 70ch; }
-  .bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 16px 0; }
-  .score { color: var(--muted); }
-  button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 26px 0 10px; }
+  p { margin: 0; }
+  .lead { color: var(--muted); max-width: 90ch; }
+  .why { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 18px 0 6px; }
+  .why .card { border-top: 4px solid var(--c); }
+  .why b { display: block; margin-bottom: 4px; }
+  .why p { color: var(--muted); font-size: 14px; }
+  .layout { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.3fr); gap: 20px; align-items: start; }
+  .side { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; }
+  @media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } .side { position: static; max-height: none; } .why { grid-template-columns: 1fr; } }
+  .bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+  .muted { color: var(--muted); font-size: 14px; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 8px; padding: 5px 14px; cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button:disabled { opacity: .55; cursor: default; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
-  .row { display: flex; gap: 12px; align-items: flex-start; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+  .case { cursor: pointer; }
+  .case.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .row { display: flex; gap: 10px; align-items: flex-start; }
   .row .text { flex: 1; min-width: 0; }
   .title { font-weight: 600; }
   .proves { color: var(--muted); font-size: 14px; margin-top: 2px; }
-  .meta { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 14px; margin-top: 8px; }
+  .meta { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; font-size: 14px; margin: 8px 0 0; }
   .meta dt { color: var(--muted); }
   .meta dd { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; overflow-wrap: anywhere; }
   .badge { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 99px; white-space: nowrap; }
+  .badge:empty { display: none; }
   .badge.pass { color: var(--pass); background: var(--pass-bg); }
   .badge.fail { color: var(--fail); background: var(--fail-bg); }
   .badge.run { color: var(--run); background: var(--run-bg); }
   .summary { margin-top: 8px; font-size: 14px; }
   details { margin-top: 8px; font-size: 13px; }
   summary { cursor: pointer; color: var(--muted); }
-  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; max-height: 360px; font-size: 12px; }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; max-height: 320px; font-size: 12px; }
   textarea { width: 100%; font: inherit; padding: 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); resize: vertical; }
-  .hops { margin: 8px 0 0; padding-left: 18px; font-size: 14px; }
+  .answer { white-space: pre-wrap; margin-top: 8px; }
   .targets { font-size: 13px; color: var(--muted); }
   .targets code { color: var(--ink); overflow-wrap: anywhere; }
-  .answer { white-space: pre-wrap; margin-top: 10px; }
+
+  /* Diagram */
+  svg { width: 100%; height: auto; display: block; }
+  .zone { fill: var(--box); stroke: var(--line); stroke-width: 1.5; }
+  .zone-label { fill: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+  .node rect { fill: var(--card); stroke: var(--line); stroke-width: 1.5; transition: stroke .2s; }
+  .node text { fill: var(--ink); font-size: 14px; text-anchor: middle; }
+  .node text.sub { fill: var(--muted); font-size: 11.5px; }
+  .node.on rect { stroke: var(--accent); stroke-width: 2.5; }
+  .node.denied rect { stroke: var(--fail); stroke-width: 2.5; }
+  .edge { fill: none; stroke-width: 2; opacity: .5; transition: opacity .25s, stroke-width .25s; }
+  .edge.hidden { opacity: 0; }
+  svg.playing .edge { opacity: .12; }
+  svg.playing .edge.hidden { opacity: 0; }
+  svg.playing .edge.on { opacity: 1; stroke-width: 3; stroke-dasharray: 8 6; animation: flow .9s linear infinite; }
+  svg .edge.focus { stroke-width: 5 !important; }
+  @keyframes flow { to { stroke-dashoffset: -28; } }
+  .edge-label { font-size: 12px; fill: var(--muted); text-anchor: middle; }
+  .num circle { stroke: var(--card); stroke-width: 2; }
+  .num text { fill: #fff; font-size: 11px; font-weight: 700; text-anchor: middle; dominant-baseline: central; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--muted); margin: 8px 0 0; }
+  .legend span::before { content: ""; display: inline-block; width: 18px; height: 3px; background: var(--c); vertical-align: middle; margin-right: 6px; border-radius: 2px; }
+
+  /* Flow */
+  .flow-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  .flow-head b { font-size: 16px; }
+  ol.steps { margin: 10px 0 0; padding: 0; list-style: none; counter-reset: s; }
+  ol.steps li { position: relative; padding: 6px 8px 6px 36px; border-radius: 8px; opacity: .25; transition: opacity .3s, background .2s; font-size: 14px; }
+  ol.steps li.shown { opacity: 1; }
+  ol.steps li:hover { background: var(--bg); }
+  ol.steps li::before { counter-increment: s; content: counter(s); position: absolute; left: 6px; top: 6px; width: 22px; height: 22px; border-radius: 50%;
+    background: var(--c); color: #fff; font-size: 12px; font-weight: 700; display: grid; place-items: center; }
+  ol.steps li.deny { color: var(--fail); }
+  ol.steps li .kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--c); margin-right: 6px; }
+  .note { margin-top: 10px; font-size: 13px; color: var(--muted); }
 </style>
 </head>
 <body>
 <main>
   <h1>A2A lab test console</h1>
-  <p class="lead">Each case calls the deployed services from inside the Container Apps environment and checks the result.
-    This console has its own managed identity: on MCP it has the same rights as the concierge (policy-tools only), and it has no model rights.
-    The first run after an idle period is slow, because the apps scale up from zero.</p>
-  <div class="bar">
-    <button class="primary" id="run-all">Run all cases</button>
-    <span class="score" id="score"></span>
-  </div>
-  <div id="cases"></div>
+  <p class="lead">Two agents and an MCP server on Azure Container Apps, with Azure AI Gateway in front of the model and the tools.
+    Pick a case to see the path its calls take, then run it against the deployed services. The first run after an idle period is slow, because the apps scale up from zero.</p>
 
-  <h2>Ask the concierge anything</h2>
-  <div class="card">
-    <textarea id="message" rows="2">What did ben@example.com order, and how much is standard shipping to Bulgaria?</textarea>
-    <div class="bar">
-      <button class="primary" id="send">Send</button>
-      <span class="score">Sample data: orders 1001–1003, ana@example.com, ben@example.com, shipping to DE and BG.</span>
+  <div class="why">
+    <div class="card" style="--c: var(--model)">
+      <b>Model calls go through AI Gateway</b>
+      <p>Each agent signs in with its own managed identity and calls an alias, not a deployment. The gateway checks the role on the alias, counts limits per caller and holds the Foundry credentials.</p>
     </div>
-    <div id="chat"></div>
+    <div class="card" style="--c: var(--mcp)">
+      <b>MCP tool calls go through AI Gateway</b>
+      <p>One MCP server is published as two gateway MCP servers, each with an allowList. Each agent may call one of them. Only the gateway has the backend key.</p>
+    </div>
+    <div class="card" style="--c: var(--a2a)">
+      <b>A2A goes direct, agent to agent</b>
+      <p>AI Gateway doesn't support A2A, and inside one workload a gateway hop adds latency but little control. To publish an agent to other teams, use API Management's A2A agent API.</p>
+    </div>
   </div>
 
-  <h2>Targets</h2>
-  <div class="targets" id="targets"></div>
+  <div class="layout">
+    <section>
+      <div class="bar">
+        <button class="primary" id="run-all">Run all cases</button>
+        <span class="muted" id="score"></span>
+      </div>
+      <div id="cases"></div>
+
+      <h2>Ask the concierge anything</h2>
+      <div class="card case" id="chat-card">
+        <textarea id="message" rows="2">What did ben@example.com order, and how much is standard shipping to Bulgaria?</textarea>
+        <div class="bar">
+          <button class="primary" id="send">Send</button>
+          <span class="muted">Sample data: orders 1001–1003, ana@example.com, ben@example.com, shipping to DE and BG.</span>
+        </div>
+        <div id="chat"></div>
+      </div>
+
+      <h2>Targets</h2>
+      <div class="targets" id="targets"></div>
+    </section>
+
+    <aside class="side">
+      <div class="card">
+        <svg id="diagram" viewBox="0 0 1000 440" role="img" aria-label="Architecture diagram"></svg>
+        <div class="legend">
+          <span style="--c: var(--model)">Model call</span>
+          <span style="--c: var(--mcp)">MCP tool call</span>
+          <span style="--c: var(--a2a)">A2A</span>
+          <span style="--c: var(--backend)">Gateway to MCP backend</span>
+          <span style="--c: var(--test)">Test call</span>
+          <span style="--c: var(--fail)">Refused</span>
+        </div>
+      </div>
+      <div class="card" id="flow">
+        <div class="flow-head"><b>Pick a case</b></div>
+        <p class="note">Select a case on the left to see its path through the architecture, step by step. Hover a step to find its arrow.</p>
+      </div>
+    </aside>
+  </div>
 </main>
 <script>
 const $ = (sel, el = document) => el.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const SVG = "http://www.w3.org/2000/svg";
+
+// ---------- The diagram ----------
+
+const ZONES = [
+  { x: 110, y: 20, w: 875, h: 140, label: "Container Apps environment", lx: 122, ly: 37 },
+  { x: 290, y: 220, w: 505, h: 175, label: "Azure AI Gateway", lx: 783, ly: 387, anchor: "end" },
+];
+const NODES = {
+  you: { x: 10, y: 70, w: 80, h: 56, label: ["You", "browser"] },
+  console: { x: 130, y: 70, w: 140, h: 56, label: ["Test console", "external ingress"] },
+  concierge: { x: 345, y: 70, w: 150, h: 56, label: ["Concierge agent", "external ingress"] },
+  orders: { x: 565, y: 70, w: 150, h: 56, label: ["Orders agent", "internal ingress"] },
+  mcp: { x: 805, y: 70, w: 150, h: 56, label: ["Shop MCP server", "4 tools, needs key"] },
+  policy: { x: 305, y: 255, w: 150, h: 50, label: ["MCP: policy-tools", "2 tools allowed"] },
+  otools: { x: 625, y: 255, w: 150, h: 50, label: ["MCP: orders-tools", "2 tools allowed"] },
+  alias: { x: 465, y: 330, w: 150, h: 50, label: ["Model alias", "gpt-5-mini"] },
+  foundry: { x: 825, y: 330, w: 130, h: 50, label: ["Foundry", "gpt-5-mini"] },
+};
+// Edge ids are "<from>-<to>", matching the steps that the server sends.
+const EDGES = {
+  "you-console": { d: "M90,98 L130,98", kind: "test" },
+  "console-concierge": { d: "M270,98 L345,98", kind: "test" },
+  "concierge-orders": { d: "M495,98 L565,98", kind: "a2a", label: [530, 82, "A2A"] },
+  "concierge-policy": { d: "M410,126 L386,255", kind: "mcp" },
+  "concierge-alias": { d: "M440,126 L520,330", kind: "model" },
+  "orders-alias": { d: "M630,126 L560,330", kind: "model" },
+  "orders-otools": { d: "M660,126 L690,255", kind: "mcp" },
+  "otools-mcp": { d: "M740,255 L860,126", kind: "backend" },
+  "policy-mcp": { d: "M380,305 L380,412 L972,412 L972,98 L955,98", kind: "backend", label: [680, 430, "backend key"] },
+  "alias-foundry": { d: "M615,355 L825,355", kind: "model", label: [720, 340, "managed identity"] },
+  "console-orders": { d: "M200,70 C200,34 640,34 640,70", kind: "test", hidden: true },
+  "console-mcp": { d: "M200,70 C200,24 880,24 880,70", kind: "test", hidden: true },
+  "console-policy": { d: "M200,126 L200,280 L305,280", kind: "test", hidden: true },
+  "console-alias": { d: "M200,126 L200,355 L465,355", kind: "test", hidden: true },
+  "console-otools": { d: "M200,126 L200,200 L700,200 L700,255", kind: "test", hidden: true },
+};
+const KIND_LABEL = { model: "Model", mcp: "MCP", a2a: "A2A", backend: "Backend", test: "Test" };
+const color = (kind) => `var(--${kind})`;
+
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+const svg = $("#diagram");
+const nodeEls = {}, edgeEls = {};
+let numLayer;
+
+function drawDiagram() {
+  const defs = el("defs", {}, svg);
+  for (const kind of [...Object.keys(KIND_LABEL), "fail"]) {
+    const m = el("marker", { id: `arrow-${kind}`, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, defs);
+    el("path", { d: "M0,0 L10,5 L0,10 z", fill: color(kind) }, m);
+  }
+  for (const z of ZONES) {
+    el("rect", { class: "zone", x: z.x, y: z.y, width: z.w, height: z.h, rx: 12 }, svg);
+    el("text", { class: "zone-label", x: z.lx, y: z.ly, "text-anchor": z.anchor || "start" }, svg).textContent = z.label;
+  }
+  for (const [id, e] of Object.entries(EDGES)) {
+    edgeEls[id] = el("path", { class: "edge" + (e.hidden ? " hidden" : ""), d: e.d, stroke: color(e.kind), "marker-end": `url(#arrow-${e.kind})` }, svg);
+    if (e.label) el("text", { class: "edge-label", x: e.label[0], y: e.label[1] }, svg).textContent = e.label[2];
+  }
+  for (const [id, n] of Object.entries(NODES)) {
+    const g = el("g", { class: "node" }, svg);
+    el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: 8 }, g);
+    const cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+    el("text", { x: cx, y: cy - 3, "font-weight": 600 }, g).textContent = n.label[0];
+    el("text", { class: "sub", x: cx, y: cy + 13 }, g).textContent = n.label[1];
+    nodeEls[id] = g;
+  }
+  numLayer = el("g", {}, svg);
+}
+
+function resetDiagram() {
+  svg.classList.remove("playing");
+  numLayer.replaceChildren();
+  for (const [id, path] of Object.entries(edgeEls)) {
+    path.classList.remove("on", "focus");
+    path.setAttribute("stroke", color(EDGES[id].kind));
+    path.setAttribute("marker-end", `url(#arrow-${EDGES[id].kind})`);
+  }
+  for (const g of Object.values(nodeEls)) g.classList.remove("on", "denied");
+}
+
+function lightStep(step, index, numbers) {
+  const path = edgeEls[step.edge];
+  if (!path) return;
+  const kind = step.deny ? "fail" : EDGES[step.edge].kind;
+  path.classList.add("on");
+  path.setAttribute("stroke", color(kind));
+  path.setAttribute("marker-end", `url(#arrow-${kind})`);
+  const [from, to] = step.edge.split("-");
+  nodeEls[from]?.classList.add("on");
+  nodeEls[to]?.classList.add(step.deny ? "denied" : "on");
+  // One number badge per edge, listing every step that uses it.
+  (numbers[step.edge] ||= []).push(index + 1);
+  const existing = numLayer.querySelector(`[data-edge="${step.edge}"]`);
+  if (existing) existing.remove();
+  const point = path.getPointAtLength(path.getTotalLength() * 0.5);
+  const label = numbers[step.edge].join(",");
+  const g = el("g", { class: "num", "data-edge": step.edge }, numLayer);
+  el("circle", { cx: point.x, cy: point.y, r: 8 + 3.5 * Math.max(0, label.length - 1), fill: color(kind) }, g);
+  el("text", { x: point.x, y: point.y }, g).textContent = label;
+}
+
+// ---------- The flow panel ----------
+
+let playToken = 0;
+
+function showFlow(title, steps, { note = "", result = null } = {}) {
+  const token = ++playToken;
+  resetDiagram();
+  svg.classList.add("playing");
+  const items = steps.map((s) => {
+    const kind = s.deny ? "fail" : EDGES[s.edge]?.kind || "test";
+    const tag = s.deny ? "Refused" : KIND_LABEL[EDGES[s.edge]?.kind] || "";
+    return `<li class="${s.deny ? "deny" : ""}" data-edge="${esc(s.edge)}" style="--c: ${color(kind)}"><span class="kind">${esc(tag)}</span>${esc(s.text)}</li>`;
+  }).join("");
+  $("#flow").innerHTML =
+    `<div class="flow-head"><b>${esc(title)}</b><span class="badge" id="flow-badge"></span><span class="muted" id="flow-actual"></span></div>
+     <ol class="steps">${items}</ol>${note ? `<p class="note">${esc(note)}</p>` : ""}`;
+  for (const li of $("#flow").querySelectorAll("li")) {
+    li.onmouseenter = () => edgeEls[li.dataset.edge]?.classList.add("focus");
+    li.onmouseleave = () => edgeEls[li.dataset.edge]?.classList.remove("focus");
+  }
+  if (result) setFlowResult(result);
+  const lis = $("#flow").querySelectorAll("li");
+  const numbers = {};
+  steps.forEach((s, i) => setTimeout(() => {
+    if (token !== playToken) return;
+    lis[i].classList.add("shown");
+    lightStep(s, i, numbers);
+  }, 450 * i));
+  return token;
+}
+
+function setFlowResult(r, token = playToken) {
+  if (token !== playToken || !$("#flow-badge")) return;
+  const badge = $("#flow-badge");
+  badge.className = "badge " + (r.running ? "run" : r.passed ? "pass" : "fail");
+  badge.textContent = r.running ? "RUNNING" : r.passed ? "PASS" : "FAIL";
+  $("#flow-actual").textContent = r.running ? "" : `${r.actual} · ${(r.ms / 1000).toFixed(1)} s`;
+}
+
+// ---------- The cases ----------
+
 const results = {};
+const ORDER_NOTE = "The model decides which tools to call, so a run can skip or repeat a step. The trace in Application Insights shows what really happened.";
 
 function renderScore() {
   const done = Object.values(results);
@@ -97,26 +330,37 @@ function renderResult(card, r) {
     (r.detail != null ? `<details><summary>Response</summary><pre>${esc(JSON.stringify(r.detail, null, 2))}</pre></details>` : "");
 }
 
+function select(c, card) {
+  for (const other of document.querySelectorAll(".case")) other.classList.remove("selected");
+  card.classList.add("selected");
+  const note = c.group === "A2A" && c.flow.length > 2 ? ORDER_NOTE : c.proves;
+  return showFlow(c.title, c.flow, { note, result: results[c.id] });
+}
+
 async function runCase(c, card) {
+  const token = select(c, card);
   const button = $("button", card);
   button.disabled = true;
   const badge = $(".badge", card);
   badge.className = "badge run";
   badge.textContent = "RUNNING";
+  setFlowResult({ running: true }, token);
+  let r;
   try {
     const res = await fetch(`/api/cases/${c.id}`, { method: "POST" });
-    const r = res.ok ? await res.json() : { passed: false, actual: `console error ${res.status}`, ms: 0 };
-    results[c.id] = r;
-    renderResult(card, r);
+    r = res.ok ? await res.json() : { passed: false, actual: `console error ${res.status}`, ms: 0 };
   } catch (e) {
-    results[c.id] = { passed: false };
-    renderResult(card, { passed: false, actual: String(e), ms: 0 });
+    r = { passed: false, actual: String(e), ms: 0 };
   }
+  results[c.id] = r;
+  renderResult(card, r);
+  setFlowResult(r, token);
   button.disabled = false;
   renderScore();
 }
 
 async function init() {
+  drawDiagram();
   const { cases, targets } = await (await fetch("/api/cases")).json();
   const root = $("#cases");
   let group = null;
@@ -127,7 +371,7 @@ async function init() {
       root.insertAdjacentHTML("beforeend", `<h2>${esc(group)}</h2>`);
     }
     const card = document.createElement("div");
-    card.className = "card";
+    card.className = "card case";
     card.innerHTML = `
       <div class="row">
         <div class="text">
@@ -139,6 +383,10 @@ async function init() {
       </div>
       <dl class="meta"><dt>Expected</dt><dd>${esc(c.expected)}</dd><dt>Actual</dt><dd class="actual">–</dd></dl>
       <div class="out"></div>`;
+    card.onclick = (e) => {
+      if (e.target.closest("button, details")) return;
+      select(c, card);
+    };
     $("button", card).onclick = () => runCase(c, card);
     root.appendChild(card);
     cards.push([c, card]);
@@ -149,26 +397,64 @@ async function init() {
     e.target.disabled = false;
   };
   $("#targets").innerHTML = Object.entries(targets).map(([k, v]) => `<div>${esc(k)}: <code>${esc(v)}</code></div>`).join("");
+  select(cases[1], cards[1][1]); // start with the order question, which shows every kind of traffic
+}
+
+// ---------- Free chat: the flow is built from what the concierge reports ----------
+
+function chatFlow(r) {
+  const steps = [{ edge: "console-concierge", text: "The console sends your question to the concierge." }];
+  if (r.status !== 200) {
+    steps.push({ edge: "concierge-alias", text: `The gateway refused the concierge's model call with ${r.status}.`, deny: true });
+    return steps;
+  }
+  const c = r.concierge || {};
+  const a2a = r.a2a_calls || [];
+  const policyCalls = Math.max(0, (c.tool_calls || 0) - a2a.length);
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  steps.push({ edge: "concierge-alias", text: `The concierge made ${plural(c.model_calls, "model call")} through the alias with its own Entra token, ${c.tokens} tokens in all.` });
+  steps.push({ edge: "alias-foundry", text: "The gateway forwarded each one to Foundry with its managed identity." });
+  if (policyCalls) {
+    steps.push({ edge: "concierge-policy", text: `It made ${plural(policyCalls, "tool call")} on policy-tools.` });
+    steps.push({ edge: "policy-mcp", text: "The gateway called the MCP server with the backend key." });
+  }
+  for (const h of a2a) {
+    steps.push({ edge: "concierge-orders", text: `A2A to the orders agent, ${h.state} in ${(h.ms / 1000).toFixed(1)} s. It asked: “${h.question}”` });
+    steps.push({ edge: "orders-alias", text: "The orders agent called the model with its own identity." });
+    steps.push({ edge: "orders-otools", text: "It looked the data up through orders-tools." });
+    steps.push({ edge: "otools-mcp", text: `The gateway called the MCP server. The orders agent answered: “${h.answer}”` });
+  }
+  if (!policyCalls && !a2a.length) steps.push({ edge: "concierge-alias", text: "The model answered without any tools." });
+  return steps;
 }
 
 $("#send").onclick = async (e) => {
   const message = $("#message").value.trim();
   if (!message) return;
   e.target.disabled = true;
+  const card = $("#chat-card");
+  for (const other of document.querySelectorAll(".case")) other.classList.remove("selected");
+  card.classList.add("selected");
+  const token = showFlow("Your question", [{ edge: "console-concierge", text: "The console sends your question to the concierge, and waits for the answer." }]);
+  setFlowResult({ running: true }, token);
   $("#chat").innerHTML = `<div class="summary"><span class="badge run">THINKING</span></div>`;
   try {
     const r = await (await fetch("/api/chat", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message }),
     })).json();
-    const hops = (r.a2a_calls || []).map((h) =>
-      `<li>A2A to <b>${esc(h.to)}</b> (${esc(h.state)}, ${(h.ms / 1000).toFixed(1)} s): “${esc(h.question)}” → ${esc(h.answer)}</li>`).join("");
     const usage = r.concierge ? `${r.concierge.model_calls} model calls, ${r.concierge.tool_calls} tool calls, ${r.concierge.tokens} tokens` : "";
     $("#chat").innerHTML =
       `<div class="summary"><span class="badge ${r.status === 200 ? "pass" : "fail"}">${esc(r.status)}</span>
          ${esc(usage)} · ${(r.console_ms / 1000).toFixed(1)} s</div>` +
       `<div class="answer">${esc(r.answer || r.error)}</div>` +
-      (hops ? `<ul class="hops">${hops}</ul>` : `<div class="proves">No A2A calls: the concierge answered with its own tools.</div>`) +
       `<details><summary>Response</summary><pre>${esc(JSON.stringify(r, null, 2))}</pre></details>`;
+    if (card.classList.contains("selected")) {
+      const a2a = (r.a2a_calls || []).length;
+      showFlow("Your question", chatFlow(r), {
+        note: "Built from what the concierge reports. The orders agent's own model and tool calls aren't reported back: see the trace in Application Insights.",
+        result: { passed: r.status === 200, actual: `${r.status}, ${a2a} A2A ${a2a === 1 ? "call" : "calls"}`, ms: r.console_ms },
+      });
+    }
   } catch (err) {
     $("#chat").innerHTML = `<div class="summary"><span class="badge fail">ERROR</span> ${esc(err)}</div>`;
   }

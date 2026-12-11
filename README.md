@@ -67,6 +67,9 @@ You can set a policy for the whole gateway or for a single model, alias or MCP s
 | **AI Gateway** | You only need to govern models and MCP tools, and built-in policies are enough |
 | **API Management** | You need custom policy logic, request transformation, semantic caching or full API lifecycle management |
 | **Both** | Business APIs stay in API Management, and AI traffic goes through AI Gateway |
+| **API Management for A2A** | You publish agents to other teams. AI Gateway has no A2A support yet, so A2A agent APIs stay in API Management. |
+
+For agent solutions, the [lab's guide](a2a-lab/README.md#ai-gateway-api-management-or-a-direct-call) compares the options for each kind of traffic: models, MCP tools and agent-to-agent calls.
 
 If one app calls one model, you may not need a gateway yet. It pays off when several teams, models or agents share the same rules.
 

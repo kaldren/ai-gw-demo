@@ -160,6 +160,12 @@ async def rate_limit():
     }
 
 
+# Each step names an edge of the console's diagram ("<from>-<to>"), says what happens there,
+# and marks a call the gateway or the server refuses.
+def step(edge: str, text: str, deny: bool = False) -> dict:
+    return {"edge": edge, "text": text, "deny": deny}
+
+
 CASES = [
     {
         "id": "policy-question",
@@ -167,6 +173,18 @@ CASES = [
         "title": "Policy question stays with the concierge",
         "proves": "The concierge answers with its own policy-tools through the gateway. It doesn't call the orders agent.",
         "expected": "200, 0 A2A calls",
+        "flow": [
+            step("console-concierge", "The console sends the question to the concierge's /api/chat, as a user would."),
+            step("concierge-alias", "The concierge calls the model alias with its managed identity's Entra token. "
+                 "The gateway checks Models User on the alias and counts the call against the limits."),
+            step("alias-foundry", "The gateway calls the Foundry deployment with its own managed identity. "
+                 "The agent never holds a model key."),
+            step("concierge-policy", "The model asks for a tool, so the concierge calls shop_get_shipping_options on policy-tools. "
+                 "The gateway checks Tools User on that server and its rate limit."),
+            step("policy-mcp", "The gateway forwards the call to the MCP server with the backend key."),
+            step("concierge-alias", "The concierge sends the tool result to the model, which writes the answer. "
+                 "No A2A call: the concierge had what it needed."),
+        ],
         "run": policy_question,
     },
     {
@@ -176,6 +194,19 @@ CASES = [
         "proves": "The concierge sends an A2A message to the orders agent over internal ingress, not through the gateway. "
         "The orders agent reads the order through orders-tools.",
         "expected": "200, 1 or more A2A calls: TASK_STATE_COMPLETED",
+        "flow": [
+            step("console-concierge", "The console sends the question to the concierge."),
+            step("concierge-alias", "The model sees that the question is about an order, which the concierge can't look up."),
+            step("concierge-policy", "The concierge reads the return policy through policy-tools."),
+            step("policy-mcp", "The gateway calls the MCP server with the backend key."),
+            step("concierge-orders", "The concierge sends an A2A message (JSON-RPC SendMessage) to the orders agent's internal URL. "
+                 "This hop doesn't go through the gateway: AI Gateway has no A2A support."),
+            step("orders-alias", "The orders agent calls the model with its own identity, so the gateway counts it separately."),
+            step("orders-otools", "It calls shop_get_order on orders-tools, the only MCP server its identity may use."),
+            step("otools-mcp", "The gateway calls the MCP server with the backend key. The orders agent completes the A2A task "
+                 "and returns its answer as an artifact."),
+            step("concierge-alias", "The concierge gives that answer to the model, which writes the reply."),
+        ],
         "run": order_question,
     },
     {
@@ -185,6 +216,10 @@ CASES = [
         "proves": "Any app in the environment can read the card and call the agent: internal ingress is a network "
         "boundary, not authentication. From the internet the same URL returns 404.",
         "expected": "200",
+        "flow": [
+            step("console-orders", "GET /.well-known/agent-card.json on the orders agent's internal URL. It works because the "
+                 "console runs in the same environment, and nothing checks who is calling. In production, add Entra auth here."),
+        ],
         "run": agent_card_inside,
     },
     {
@@ -193,6 +228,12 @@ CASES = [
         "title": "policy-tools lists only its allowed tools",
         "proves": "The backend has four tools. The gateway's allowList publishes two of them on this MCP server.",
         "expected": "200, 2 tools",
+        "flow": [
+            step("console-policy", "tools/list on policy-tools with the console's own Entra token. The console has Tools User "
+                 "on this server, so the gateway lets the call through."),
+            step("policy-mcp", "The gateway lists the backend's four tools with the backend key, then publishes only the two "
+                 "in this server's allowList, under the namespace shop_."),
+        ],
         "run": tools_allowed,
     },
     {
@@ -202,6 +243,10 @@ CASES = [
         "proves": "This console has Tools User on policy-tools only, like the concierge. "
         "The gateway refuses orders-tools based on the caller's Entra identity.",
         "expected": "403",
+        "flow": [
+            step("console-otools", "tools/list on orders-tools. The console has no role on this server, so the gateway returns "
+                 "403. The MCP server never sees the call.", deny=True),
+        ],
         "run": tools_denied,
     },
     {
@@ -211,6 +256,12 @@ CASES = [
         "proves": f"{TOOL_CALLS_PER_MINUTE + 5} calls at once: the gateway counts them per caller identity and returns 429 "
         "past the limit. Wait a minute before running the policy-tools case again.",
         "expected": "some 429",
+        "flow": [
+            step("console-policy", f"{TOOL_CALLS_PER_MINUTE + 5} tools/list calls at once, all with the console's identity."),
+            step("policy-mcp", f"Up to {TOOL_CALLS_PER_MINUTE} pass and reach the MCP server."),
+            step("console-policy", "The gateway refuses the rest with 429 and a Retry-After header. Each identity has its own "
+                 "counter, so the concierge isn't affected.", deny=True),
+        ],
         "run": rate_limit,
     },
     {
@@ -219,6 +270,10 @@ CASES = [
         "title": "Calling the MCP server directly, without a key",
         "proves": "The MCP server is reachable on the internet, so it rejects any call without the gateway's backend key.",
         "expected": "401",
+        "flow": [
+            step("console-mcp", "POST /mcp straight to the MCP server, around the gateway. The server needs the backend key "
+                 "that only the gateway has, so it returns 401.", deny=True),
+        ],
         "run": mcp_no_key,
     },
     {
@@ -227,6 +282,10 @@ CASES = [
         "title": "Calling the MCP server directly, with a wrong key",
         "proves": "Only the gateway knows the key. Agents never see it.",
         "expected": "401",
+        "flow": [
+            step("console-mcp", "The same call with a made-up X-Api-Key. The server compares it with the gateway's key and "
+                 "returns 401.", deny=True),
+        ],
         "run": mcp_wrong_key,
     },
     {
@@ -235,6 +294,10 @@ CASES = [
         "title": "Calling the model without the Models User role",
         "proves": "Model access is granted per identity on the alias. This console has no grant there.",
         "expected": "403",
+        "flow": [
+            step("console-alias", "chat/completions on the alias with the console's token. It has no Models User grant on the "
+                 "alias, so the gateway returns 403. Foundry is never called, so no tokens are spent.", deny=True),
+        ],
         "run": model_denied,
     },
 ]
