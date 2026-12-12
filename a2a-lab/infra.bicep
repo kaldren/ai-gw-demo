@@ -1,4 +1,5 @@
-// Two agents and one MCP server on Azure Container Apps, wired to the AI Gateway that ../main.bicep deploys.
+// Two agents, one MCP server and its Cosmos DB database on Azure Container Apps, wired to the AI Gateway that
+// ../main.bicep deploys.
 // Deploy it with deploy.sh: a first pass (deployApps=false) creates the registry and identities, agent_id.py
 // creates the Entra agent identities, the image is built, then a second pass (deployApps=true) creates the apps,
 // the gateway's MCP servers and the role grants.
@@ -107,6 +108,56 @@ resource acrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (ap
 }]
 
 
+// ---------- The shop's database: Cosmos DB for NoSQL, serverless ----------
+// Only the MCP server's managed identity can read or write it. Agents reach the data through gateway MCP tools,
+// never directly: they hold no data-plane role, and keys are switched off, so there is no secret to leak either.
+
+resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2026-03-15' = {
+  name: 'cosmos-a2a-${suffix}'
+  location: location
+  kind: 'GlobalDocumentDB'
+  properties: {
+    databaseAccountOfferType: 'Standard'
+    capabilities: [ { name: 'EnableServerless' } ] // pay per request, nothing when idle
+    locations: [ { locationName: location, failoverPriority: 0 } ]
+    consistencyPolicy: { defaultConsistencyLevel: 'Session' }
+    disableLocalAuth: true // no account keys: Entra tokens and data-plane RBAC only
+    minimalTlsVersion: 'Tls12'
+    publicNetworkAccess: 'Enabled' // a demo shortcut, see the README. RBAC still refuses every caller but the MCP server.
+  }
+}
+
+resource shopDb 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2026-03-15' = {
+  parent: cosmos
+  name: 'shop'
+  properties: { resource: { id: 'shop' } }
+}
+
+resource ordersContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2026-03-15' = {
+  parent: shopDb
+  name: 'orders'
+  properties: {
+    resource: {
+      id: 'orders'
+      partitionKey: { paths: ['/id'], kind: 'Hash' } // point reads by order number; listing by email is a small cross-partition query
+    }
+  }
+}
+
+// Cosmos DB Built-in Data Contributor: read and write items. Scoped to the orders container, not the account,
+// so the MCP server can't read other containers or change the database itself.
+var cosmosDataContributorId = '00000000-0000-0000-0000-000000000002'
+
+resource mcpCosmosGrant 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2026-03-15' = {
+  parent: cosmos
+  name: guid(cosmos.id, identities[2].id, cosmosDataContributorId)
+  properties: {
+    roleDefinitionId: '${cosmos.id}/sqlRoleDefinitions/${cosmosDataContributorId}'
+    principalId: identities[2].properties.principalId
+    scope: '${cosmos.id}/dbs/${shopDb.name}/colls/${ordersContainer.name}'
+  }
+}
+
 // ---------- The container apps ----------
 
 var image = '${registry.properties.loginServer}/a2a-lab:${imageTag}'
@@ -146,13 +197,17 @@ resource mcpApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps) {
           env: [
             { name: 'APP_MODULE', value: 'mcp_server' }
             { name: 'MCP_BACKEND_KEY', secretRef: 'mcp-backend-key' }
+            { name: 'AZURE_CLIENT_ID', value: identities[2].properties.clientId } // the identity with the Cosmos DB role
+            { name: 'COSMOS_ENDPOINT', value: cosmos.properties.documentEndpoint }
+            { name: 'COSMOS_DATABASE', value: shopDb.name }
+            { name: 'COSMOS_CONTAINER', value: ordersContainer.name }
           ]
         }
       ]
       scale: cheapScale()
     }
   }
-  dependsOn: [acrPull]
+  dependsOn: [acrPull, mcpCosmosGrant]
 }
 
 var agentEnv = [
@@ -187,6 +242,8 @@ resource ordersApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps) {
             { name: 'AGENT_BLUEPRINT_ID', value: hasAgentId ? agentId.orders.blueprintAppId : '' }
             { name: 'AGENT_IDENTITIES', value: hasAgentId ? string(agentId.orders.agents) : '' }
             { name: 'ORDERS_API_AUDIENCE', value: ordersApiAppId } // inbound A2A calls need a token for this API
+            // Only for the lab's probe, which shows that Cosmos DB refuses this agent. Its tools never use it.
+            { name: 'COSMOS_ENDPOINT', value: cosmos.properties.documentEndpoint }
           ])
         }
       ]
@@ -250,6 +307,7 @@ resource consoleApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps) {
             { name: 'MCP_DIRECT_URL', value: 'https://${mcpApp!.properties.configuration.ingress.fqdn}/mcp' }
             { name: 'TOOL_CALLS_PER_MINUTE', value: string(toolCallsPerMinute) }
             { name: 'ORDERS_API_SCOPE', value: ordersApiScope }
+            { name: 'COSMOS_ENDPOINT', value: cosmos.properties.documentEndpoint } // shown as a target, never called
           ])
         }
       ]
@@ -259,7 +317,7 @@ resource consoleApp 'Microsoft.App/containerApps@2025-07-01' = if (deployApps) {
   dependsOn: [acrPull]
 }
 
-// ---------- The gateway: two MCP servers over one backend, and who may call what ----------
+// ---------- The gateway: three MCP servers over one backend, and who may call what ----------
 
 #disable-next-line BCP081
 resource gateway 'Microsoft.ApiManagement/aigateways@2026-11-01' existing = {
@@ -278,8 +336,9 @@ resource alias 'Microsoft.ApiManagement/aigateways/workspaces/aliases@2026-11-01
   name: modelAlias
 }
 
-// Both MCP servers federate the same backend under the namespace "shop", so its tools are published as shop_<tool>.
-// Each server publishes only the tools in its allowList, and each agent may call only one server.
+// All three MCP servers federate the same backend under the namespace "shop", so its tools are published as
+// shop_<tool>. Each server publishes only the tools in its allowList. Reads and writes are separate servers, so
+// "may change orders" is its own Azure role grant.
 var mcpServers = [
   {
     name: 'orders-tools'
@@ -290,6 +349,11 @@ var mcpServers = [
     name: 'policy-tools'
     description: 'Shipping options and the return policy.'
     allowList: ['shop_get_shipping_options', 'shop_get_return_policy']
+  }
+  {
+    name: 'orders-write-tools'
+    description: 'Create orders, change their status and delete orders that haven\'t shipped.'
+    allowList: ['shop_create_order', 'shop_update_order_status', 'shop_delete_order']
   }
 ]
 
@@ -329,13 +393,16 @@ resource toolServers 'Microsoft.ApiManagement/aigateways/workspaces/toolServers@
   }
 }]
 
-// Least privilege, per agent identity. The same container runs three concierge identities with different rights:
-//   concierge-retail      model, policy-tools (and Orders.Read on the orders agent, an Entra app role: agent_id.py)
+// Least privilege, per agent identity. The same container runs four concierge identities with different rights:
+//   concierge-retail      model, policy-tools (and Orders.Read + Orders.Write on the orders agent, Entra app roles: agent_id.py)
+//   concierge-readonly    model, policy-tools (and Orders.Read only)
 //   concierge-partner     model, policy-tools
 //   concierge-unapproved  nothing: a new agent identity starts with no access
-//   orders-agent          model, orders-tools
-var modelUsers = hasAgentId ? [agentId.objectIds['concierge-retail'], agentId.objectIds['concierge-partner'], agentId.objectIds['orders-agent']] : []
-var policyToolsUsers = hasAgentId ? [agentId.objectIds['concierge-retail'], agentId.objectIds['concierge-partner']] : []
+//   orders-agent          model, orders-tools, orders-write-tools
+// No agent identity has a role on Cosmos DB: only the MCP server's managed identity does (mcpCosmosGrant).
+var conciergeModelUsers = ['concierge-retail', 'concierge-readonly', 'concierge-partner']
+var modelUsers = hasAgentId ? map(concat(conciergeModelUsers, ['orders-agent']), name => agentId.objectIds[name]) : []
+var policyToolsUsers = hasAgentId ? map(conciergeModelUsers, name => agentId.objectIds[name]) : []
 var ordersToolsUsers = hasAgentId ? [agentId.objectIds['orders-agent']] : []
 
 resource agentModelGrants 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in modelUsers: {
@@ -361,6 +428,16 @@ resource agentPolicyToolsGrants 'Microsoft.Authorization/roleAssignments@2022-04
 resource agentOrdersToolsGrants 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in ordersToolsUsers: if (deployApps) {
   scope: toolServers[0] // orders-tools
   name: guid(toolServers[0].id, principalId, gatewayToolsUserRoleId)
+  properties: {
+    principalId: principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', gatewayToolsUserRoleId)
+  }
+}]
+
+resource agentOrdersWriteToolsGrants 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in ordersToolsUsers: if (deployApps) {
+  scope: toolServers[2] // orders-write-tools
+  name: guid(toolServers[2].id, principalId, gatewayToolsUserRoleId)
   properties: {
     principalId: principalId
     principalType: 'ServicePrincipal'
@@ -399,3 +476,6 @@ output ordersInternalUrl string = ordersInternalUrl
 output mcpDirectUrl string = deployApps ? 'https://${mcpApp!.properties.configuration.ingress.fqdn}/mcp' : ''
 output ordersToolsEndpoint string = '${gatewayUrl}/default/toolservers/orders-tools/mcp'
 output policyToolsEndpoint string = '${gatewayUrl}/default/toolservers/policy-tools/mcp'
+output ordersWriteToolsEndpoint string = '${gatewayUrl}/default/toolservers/orders-write-tools/mcp'
+output cosmosAccount string = cosmos.name
+output cosmosEndpoint string = cosmos.properties.documentEndpoint

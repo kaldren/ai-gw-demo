@@ -1,6 +1,6 @@
 # Lab: agents talking A2A and MCP, governed by Azure AI Gateway
 
-Two agents and one MCP server on Azure Container Apps, using the gateway from the [main guide](../README.md). The lab answers two design questions: **which agent traffic should go through AI Gateway**, and **how do agents get their own identity and rights** with [Microsoft Entra Agent ID](#agent-identities-with-microsoft-entra-agent-id)?
+Two agents, one MCP server and a Cosmos DB database on Azure Container Apps, using the gateway from the [main guide](../README.md). The lab answers three design questions: **which agent traffic should go through AI Gateway**, **how do agents get their own identity and rights** with [Microsoft Entra Agent ID](#agent-identities-with-microsoft-entra-agent-id), and **how do agents use a database without touching it** ([database behind MCP tools](#the-database-behind-mcp-tools), with the reasoning in [STACK.md](STACK.md))?
 
 > A proof of concept, built cheaply on purpose. Each decision below names what to change for production. Network controls such as firewalls are out of scope.
 
@@ -11,8 +11,8 @@ flowchart LR
     user(["User"]) -- "HTTPS" --> concierge
 
     subgraph cae["Container Apps environment (Consumption)"]
-        concierge["Concierge agent<br/>3 agent identities"]
-        orders["Orders agent<br/>internal ingress,<br/>needs Orders.Read"]
+        concierge["Concierge agent<br/>4 agent identities"]
+        orders["Orders agent<br/>internal ingress,<br/>Orders.Read / Orders.Write"]
         mcp["Shop MCP server"]
         console["Test console<br/>external ingress"]
     end
@@ -20,8 +20,10 @@ flowchart LR
     subgraph gw["Azure AI Gateway"]
         alias["Model alias<br/>gpt-5-mini"]
         policyTools["MCP: policy-tools"]
-        ordersTools["MCP: orders-tools"]
+        ordersTools["MCP: orders-tools<br/>read"]
+        writeTools["MCP: orders-write-tools<br/>create, update, delete"]
     end
+    cosmos[("Cosmos DB<br/>serverless, no keys")]
 
     entra["Microsoft Entra ID<br/>blueprints and agent identities"]
     concierge -. "token exchange" .-> entra
@@ -31,14 +33,16 @@ flowchart LR
     concierge -- "agent token" --> alias
     orders -- "agent token" --> alias
     concierge -- "agent token" --> policyTools
-    orders -- "agent token" --> ordersTools
-    policyTools & ordersTools -- "backend key" --> mcp
+    orders -- "agent token" --> ordersTools & writeTools
+    policyTools & ordersTools & writeTools -- "backend key" --> mcp
+    mcp -- "managed identity,<br/>Data Contributor on the container" --> cosmos
+    orders -. "direct: 403" .-x cosmos
     alias -- "managed identity" --> model[("Foundry<br/>gpt-5-mini")]
     tester(["You"]) -. "browser" .-> console
     console -. "runs each case" .-> concierge
 ```
 
-**How a question flows:** a user asks the concierge *"Where is order 1001, and can I still return it?"* The concierge reads the return policy through `policy-tools`. It can't see orders, so it asks the orders agent over A2A. The orders agent calls `shop_get_order` through `orders-tools` and answers. Every model call and tool call passes the gateway, where it is authenticated, limited and logged. The agent-to-agent call doesn't. Each call carries a token of the calling **agent identity**, not of the container. The gateway checks that identity's Azure roles, and the orders agent checks its `Orders.Read` app role.
+**How a question flows:** a user asks the concierge *"Where is order 1001, and can I still return it?"* The concierge reads the return policy through `policy-tools`. It can't see orders, so it asks the orders agent over A2A. The orders agent calls `shop_get_order` through `orders-tools` and answers. The order lives in Cosmos DB, and only the MCP server can read it. Every model call and tool call passes the gateway, where it is authenticated, limited and logged. The agent-to-agent call doesn't. Each call carries a token of the calling **agent identity**, not of the container. The gateway checks that identity's Azure roles, and the orders agent checks its `Orders.Read` app role.
 
 ## Agent identities with Microsoft Entra Agent ID
 
@@ -79,12 +83,14 @@ The claims that matter in the final token (run the console's token exchange case
 
 **Two layers of authorization, both per agent identity:**
 
-| Agent identity | Model alias (Azure role) | `policy-tools` (Azure role) | `orders-tools` (Azure role) | Orders agent (Entra app role) |
-|---|---|---|---|---|
-| `concierge-retail` | Models User | Tools User | | `Orders.Read` |
-| `concierge-partner` | Models User | Tools User | | |
-| `concierge-unapproved` | | | | |
-| `orders-agent` | Models User | | Tools User | |
+| Agent identity | Model alias (Azure role) | `policy-tools` (Azure role) | `orders-tools` (Azure role) | `orders-write-tools` (Azure role) | Orders agent (Entra app role) | Cosmos DB (data-plane role) |
+|---|---|---|---|---|---|---|
+| `concierge-retail` | Models User | Tools User | | | `Orders.Read`, `Orders.Write` | |
+| `concierge-readonly` | Models User | Tools User | | | `Orders.Read` | |
+| `concierge-partner` | Models User | Tools User | | | | |
+| `concierge-unapproved` | | | | | | |
+| `orders-agent` | Models User | | Tools User | Tools User | | |
+| *MCP server's managed identity* (not an agent) | | | | | | Data Contributor on `shop/orders` |
 
 Azure roles are granted in [infra.bicep](infra.bicep), because they're on Azure resources. Blueprints, agent identities and app roles are directory objects, created by [agent_id.py](agent_id.py) with Microsoft Graph.
 
@@ -98,6 +104,75 @@ Azure roles are granted in [infra.bicep](infra.bicep), because they're on Azure 
 - **Graph's default response for an agent identity has no `appId`**: ask for it with `$select`.
 - One blueprint can be single-instance or multi-instance. This lab uses multi-instance (the GA default), where each agent identity has its own client ID; single-instance mode is in preview.
 
+
+## The database behind MCP tools
+
+The orders are in Cosmos DB for NoSQL (serverless): database `shop`, container `orders`, partition key `/id`. The agents never connect to it. They call MCP tools through the gateway, and the MCP server is the only thing that talks to the database. Why Cosmos DB and not PostgreSQL, and when to propose this pattern: see [STACK.md](STACK.md).
+
+```mermaid
+sequenceDiagram
+    participant C as Concierge<br/>(concierge-retail)
+    participant O as Orders agent<br/>(orders-agent)
+    participant G as AI Gateway<br/>orders-write-tools
+    participant M as MCP server
+    participant D as Cosmos DB
+    C->>O: A2A "create an order…", token with Orders.Read + Orders.Write
+    Note over O: caller has Orders.Write,<br/>so this run gets the write tools
+    O->>G: tools/call shop_create_order, orders-agent's token
+    Note over G: Tools User on this server?<br/>rate limit per identity
+    G->>M: same call, X-Api-Key
+    M->>D: create_item, managed identity token
+    D-->>M: 201, 7.05 RU
+    M-->>O: {order, db: {operation, status, request_units}}
+    O-->>C: answer + A2A data part with every tool call
+```
+
+**Five checks decide whether a change reaches the database**, made by four components:
+
+| Layer | Checked by | Question | Refusal |
+|---|---|---|---|
+| Entra app role `Orders.Read` / `Orders.Write` | Orders agent | May this caller ask the orders agent at all, and may it ask for changes? | `403` on the A2A call, or a run without write tools |
+| Azure role *Tools User* on `orders-tools` or `orders-write-tools` | AI Gateway | May this agent identity call these tools? | `403` from the gateway |
+| `allowList` on each gateway MCP server | AI Gateway | Is the tool published on this server? | The tool isn't listed |
+| Rules inside the tool | MCP server | Is this change valid? Status from a fixed list, no deleting a shipped order, ETag on delete | An `error` in the tool result |
+| Data-plane role on the container | Cosmos DB | May this identity read or write these items? | `403` from Cosmos DB |
+
+**The gateway can't see who asked the orders agent.** It sees `orders-agent`, which holds Tools User on both order servers. If the orders agent always offered every tool, any caller with `Orders.Read` could have it write on their behalf: the *confused deputy* problem. So the orders agent gives a run the write tools only when the caller's token has `Orders.Write` ([`app/orders_agent.py`](app/orders_agent.py), `OrdersAgentExecutor`). The model never sees a tool it may not use. The alternative is to send the caller's identity through to the gateway (on-behalf-of), which [Beyond the demo](STACK.md#beyond-the-demo) discusses.
+
+**The tools enforce the business rules, not the model.** [`app/mcp_server.py`](app/mcp_server.py) takes statuses from a fixed list, uses a partial update (`patch`) so two writers can't overwrite each other, refuses to delete a shipped or delivered order, and deletes with the item's ETag. Queries are parameterized: the model supplies values, never query text. Each result carries a `db` record (operation, status, request units, identity used), which the orders agent passes back in an A2A data part, so the test console can show every database call.
+
+**The sample data** (orders 1001–1003) is written when the MCP server starts and finds the container empty. To start again, delete the container with your control-plane rights, run the first Bicep pass again, and restart the MCP server (or wait until it scales to zero):
+
+```bash
+az cosmosdb sql container delete -g rg-ai-gw-demo -a "$(az cosmosdb list -g rg-ai-gw-demo --query '[0].name' -o tsv)" -d shop -n orders --yes
+az deployment group create -g rg-ai-gw-demo -n a2a-lab --template-file infra.bicep -p deployApps=false -o none
+MCP_APP=$(az containerapp list -g rg-ai-gw-demo --query "[?starts_with(name,'ca-mcp-')].name | [0]" -o tsv)
+az containerapp revision restart -g rg-ai-gw-demo -n "$MCP_APP" --revision "$(az containerapp show -g rg-ai-gw-demo -n "$MCP_APP" --query properties.latestRevisionName -o tsv)"
+```
+
+This also shows the split between the two planes: as Owner you can delete the container, but you can't read an order in it, because you hold no data-plane role either.
+
+### Experiments
+
+Each one changes one thing. Redeploy with `./deploy.sh` after a code or Bicep change, then rerun the cases in the console.
+
+1. **Remove the orders agent's caller check.**
+   *Predict:* can `concierge-readonly` now change an order, and would the gateway notice?
+   *Change:* in [`app/orders_agent.py`](app/orders_agent.py), set `mode = "write"` unconditionally.
+   *Observe:* the case *A read-only caller can't make the orders agent write* fails, the write appears in the tool table, and the gateway logs show only `orders-agent`.
+   *Explain:* the gateway authorizes the agent that calls it, not the one that asked. Any agent that holds write tools for others must check its caller, or pass the caller's identity on. The experiment can't show how on-behalf-of would fix it.
+
+2. **Give the MCP server read-only data rights.**
+   *Predict:* which tools still work, and what does the user hear about the rest?
+   *Change:* in [`infra.bicep`](infra.bicep), set `cosmosDataContributorId` to `00000000-0000-0000-0000-000000000001` (Cosmos DB Built-in Data Reader) and redeploy.
+   *Observe:* reads still work; create, update and delete fail inside the MCP server with a Cosmos DB `403`. Look at what the orders agent reports.
+   *Explain:* the database's own role is the last line of defence, even if the gateway and the agents are misconfigured. It also shows that the tools need clearer error results for permission failures.
+
+3. **Let an agent at the database directly.**
+   *Predict:* what would you gain, and what would you lose?
+   *Change:* grant `orders-agent` *Cosmos DB Built-in Data Reader*: `az cosmosdb sql role assignment create -g rg-ai-gw-demo -a <account> --role-definition-id 00000000-0000-0000-0000-000000000001 --principal-id <orders-agent object id> --scope /dbs/shop/colls/orders`. The object ID is in `.agent-id.json`.
+   *Observe:* the case *The orders agent reads Cosmos DB directly* now gets `200` (it never returns the order itself).
+   *Explain:* direct access works and is one hop shorter, but those reads skip the gateway's limits and logs, and the tools' rules. Remove the grant afterwards: `az cosmosdb sql role assignment delete`.
 
 ## AI Gateway, API Management or a direct call?
 
@@ -147,8 +222,11 @@ Sources: [AI Gateway and API Management](https://learn.microsoft.com/azure/ai-ga
 | 7 | **The cheapest compute:** Consumption profile, 0.25 vCPU, scale to zero, one image with four entry points, ACR Basic. | It costs close to nothing when idle. | Separate images and pipelines, and `minReplicas: 1` to avoid cold starts. |
 | 8 | **Both agents send OpenTelemetry to Application Insights**, including agent runs, model and MCP calls and A2A requests. The trace context crosses the A2A hop. | One trace per user question, across both agents. | Also connect the gateway's telemetry (see AI Gateway lab 13). |
 | 9 | **Each agent acts as an Entra agent identity.** The managed identity is only the blueprint's credential and holds no gateway role. The orders agent requires a token for its API with the `Orders.Read` app role, and checks it in code with PyJWT. | Rights, limits and logs per agent, with a sponsor, instead of per container. One container can run several agents with different rights. | Validate tokens with a maintained library such as the [Entra SDK for Agent ID](https://learn.microsoft.com/entra/msidweb/agent-id-sdk/overview) sidecar. Set *assignment required* on the API so Entra refuses tokens to unassigned callers. Add Conditional Access for agents. |
+| 10 | **Agents reach the database only through gateway MCP tools.** The MCP server's managed identity holds *Cosmos DB Built-in Data Contributor* on the `orders` container; no agent holds any data role. Local auth (keys) is off. | One choke point for every data access: the gateway authenticates, limits and logs each call, and the tools hold the rules. Agents can't run arbitrary queries. | Same. Add private endpoints and turn off public network access on Cosmos DB. Use a custom data role without delete if nobody needs it. |
+| 11 | **Reads and writes are separate gateway MCP servers** (`orders-tools`, `orders-write-tools`), and the orders agent offers write tools only to callers with `Orders.Write`. | Changing data is its own grant at every layer: gateway role, app role, tool. | Pass the caller's identity through (on-behalf-of), so the gateway and the database log who really asked. |
+| 12 | **Cosmos DB for NoSQL, serverless**, partition key `/id`. | Fastest to provision here (about 1.5 minutes for the account), nothing to pay when idle, and data-plane RBAC can be granted in Bicep. See [STACK.md](STACK.md). | Pick the partition key from the real access pattern, and provisioned or autoscale throughput for steady load. |
 
-**Stack:** Python 3.13, [Pydantic AI](https://ai.pydantic.dev) for the agents, [`a2a-sdk`](https://github.com/a2aproject/a2a-python) for A2A, the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) for the server. Infrastructure is in [infra.bicep](infra.bicep).
+**Stack:** Python 3.13, [Pydantic AI](https://ai.pydantic.dev) for the agents, [`a2a-sdk`](https://github.com/a2aproject/a2a-python) for A2A, the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) for the server, [`azure-cosmos`](https://learn.microsoft.com/azure/cosmos-db/nosql/sdk-python) for the database. Infrastructure is in [infra.bicep](infra.bicep).
 
 ## Deploy
 
@@ -181,8 +259,12 @@ Open the **test console** at the URL in the `consoleUrl` output. Select a case t
 | 25 tool calls at once, limit 20 a minute | some `429` |
 | The MCP server directly, without a key or with a wrong one | `401` |
 | The model without *Models User* on the alias | `403` |
+| Create, update, read and delete an order as `concierge-retail` | `200`, create, update and delete tools called, none failed |
+| `concierge-readonly` asks to change an order | A2A completes, the run had `orders-tools` only, no write calls |
+| The orders agent reads Cosmos DB directly with its own token | `403` from Cosmos DB |
+| `orders-write-tools` without the role | `403` |
 
-The console has its own managed identity, with the concierge's MCP rights (`policy-tools` only) and no model rights. That's how it shows both allowed and denied calls. It is a plain workload, not an agent. It also has a box for asking the concierge anything, as any of its agent identities. The diagram then shows the path that answer really took, built from the model calls, tool calls, token requests and A2A hops that the concierge reports.
+The console has its own managed identity, with the concierge's MCP rights (`policy-tools` only) and no model rights. That's how it shows both allowed and denied calls. It is a plain workload, not an agent. It also has a box for asking the concierge anything, as any of its agent identities, with buttons for a read, a create, an update and a delete. The diagram then shows the path that answer really took, built from what the agents report: the concierge's model and tool calls, its A2A hops, and the orders agent's tool calls with the database operation, status and request units of each. A table under the answer lists the same tool calls. After a database case runs, the diagram replays its real path the same way.
 
 The console has no sign-in, and anyone with its URL can spend model tokens, within the gateway's limits. The concierge's token exchange endpoint returns claims, never tokens, but it is public too.
 
@@ -207,13 +289,22 @@ The first call after an idle period is slow, because the apps scale up from zero
 |---|---|
 | Call the MCP server directly: `curl -i -X POST "$(out mcpDirectUrl)"` | `401`: only the gateway has the backend key |
 | Call the orders agent from your laptop: `curl -i "$(out ordersInternalUrl)/.well-known/agent-card.json"` | `404`: the environment's edge doesn't route outside traffic to an internal app |
-| List tools on each gateway MCP server (see below) | `orders-tools` shows only order tools, `policy-tools` only policy tools |
+| List tools on each gateway MCP server (see below) | `orders-tools` shows only the read tools, `orders-write-tools` only the write tools, `policy-tools` only policy tools |
+| Read an order in Cosmos DB with your own sign-in (below) | `403`: Owner on the resource group is a control-plane role, and data needs a data-plane role |
 
 ```bash
 TOKEN=$(az account get-access-token --scope https://ai.gateway.azure.com/.default --query accessToken -o tsv)
 curl -s "$(out ordersToolsEndpoint)" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" -H "MCP-Protocol-Version: 2025-06-18" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+```bash
+# You own the account, but can't read its data: Cosmos DB checks data-plane roles, and keys are off.
+COSMOS=$(out cosmosEndpoint)
+TOKEN=$(az account get-access-token --resource "${COSMOS%:443/}" --query accessToken -o tsv)
+curl -s "${COSMOS}dbs/shop/colls/orders/docs/1001" -H "Authorization: $(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote("type=aad&ver=1.0&sig="+sys.argv[1],safe=""))' "$TOKEN")" \
+  -H "x-ms-version: 2018-12-31" -H "x-ms-date: $(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')" -H 'x-ms-documentdb-partitionkey: ["1001"]'
 ```
 
 To run an agent on your laptop, the deployment gives you *AI Gateway User*, so your Azure CLI sign-in works in place of an agent identity. Without `AGENT_IDENTITIES` the agents use it, and without `ORDERS_API_AUDIENCE` the orders agent doesn't check tokens:
@@ -225,7 +316,7 @@ uv run uvicorn app.concierge_agent:app --port 8000   # its A2A calls need a loca
 
 ## Cost and clean up
 
-When idle, the apps scale to zero, and the monthly Container Apps free grant covers light use. What remains is ACR Basic (about $5 a month), Log Analytics ingestion (capped at 1 GB a day), model tokens and the gateway itself (see the [main guide](../README.md#before-you-commit)).
+When idle, the apps scale to zero, and the monthly Container Apps free grant covers light use. Cosmos DB serverless bills per request unit and per GB stored: the lab's few orders and a few hundred tool calls cost cents. What remains is ACR Basic (about $5 a month), Log Analytics ingestion (capped at 1 GB a day), model tokens and the gateway itself (see the [main guide](../README.md#before-you-commit)).
 
 ```bash
 az group delete --name rg-ai-gw-demo
@@ -234,7 +325,7 @@ az group delete --name rg-ai-gw-demo
 The Agent ID objects are in Entra, not in the resource group. Delete the agent identities first, then the blueprints:
 
 ```bash
-for name in concierge-retail concierge-partner concierge-unapproved orders-agent; do
+for name in concierge-retail concierge-readonly concierge-partner concierge-unapproved orders-agent; do
   id=$(az rest --url "https://graph.microsoft.com/v1.0/servicePrincipals/microsoft.graph.agentIdentity?\$filter=displayName eq '$name'&\$select=id" --query "value[0].id" -o tsv)
   [ -n "$id" ] && az rest --method delete --url "https://graph.microsoft.com/v1.0/servicePrincipals/$id"
 done

@@ -1,7 +1,8 @@
 """Concierge agent: the entry point that users call.
 
 It answers shipping and return questions with the gateway's policy-tools MCP server, and it delegates
-order questions to the orders agent over A2A. It has no access to the order tools itself.
+everything about orders (reading, creating, changing, deleting) to the orders agent over A2A. It has no access to the
+order tools or the database itself.
 
 One container, several Entra agent identities from the same blueprint. Each request picks which one to act as,
 so the lab can show the same code getting different answers from the gateway and the orders agent.
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 
 import httpx2
 from a2a.client import ClientConfig, create_client
-from a2a.helpers import get_message_text, get_stream_response_text, new_text_message
+from a2a.helpers import get_data_parts, get_message_text, get_stream_response_text, new_text_message
 from a2a.types import Role, SendMessageRequest, TaskState
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -55,8 +56,9 @@ def build_agent(identity: AgentIdentity | None) -> Agent:
         deps_type=Hops,
         instructions=(
             "You are the concierge of an online shop. Answer shipping and return questions with your tools. "
-            "For anything about a specific order or a customer's orders, ask the orders agent. "
-            "If the orders agent refuses you, say that you aren't allowed to look up orders. "
+            "For anything about orders, ask the orders agent: looking up an order or a customer's orders, and "
+            "creating, changing or deleting orders. Pass on order numbers, emails, statuses and amounts exactly. "
+            "If the orders agent refuses you, say that you aren't allowed to do that. "
             "Answer in at most three sentences."
         ),
         toolsets=[gateway_tools("policy-tools", token)],
@@ -82,7 +84,7 @@ async def orders_agent_client(identity: AgentIdentity | None):
 
 
 async def ask_orders_agent(ctx: RunContext[Hops], question: str) -> str:
-    """Ask the orders agent about a specific order or about a customer's orders. Include the order number or email."""
+    """Ask the orders agent to look up, create, change or delete orders. Include order numbers, emails and amounts."""
     started = time.perf_counter()
     identity = ctx.deps.identity
     call = {"to": "orders-agent", "question": question}
@@ -97,6 +99,10 @@ async def ask_orders_agent(ctx: RunContext[Hops], question: str) -> str:
             answer = get_stream_response_text(response) or answer
             if response.HasField("task"):
                 state = TaskState.Name(response.task.status.state)
+                # The orders agent's data part: who it saw calling, which tool servers it used, and every tool call.
+                for artifact in response.task.artifacts:
+                    for data in get_data_parts(artifact.parts):
+                        call["orders_agent"] = data
                 if not answer and response.task.status.HasField("message"):
                     answer = get_message_text(response.task.status.message)
     except Exception as error:  # the orders agent said 401 or 403: report it, that's what the lab shows

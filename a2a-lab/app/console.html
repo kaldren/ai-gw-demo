@@ -9,13 +9,13 @@
   :root {
     --bg: #f6f7f9; --card: #fff; --ink: #1b1f24; --muted: #5d6673; --line: #e2e5ea; --box: #fbfcfd;
     --pass: #1a7f37; --pass-bg: #e6f4ea; --fail: #c62828; --fail-bg: #fdecea; --run: #8a6100; --run-bg: #fff4d6;
-    --accent: #2457c5; --model: #7b3fe4; --mcp: #00897b; --a2a: #e8710a; --backend: #6b7b8c; --test: #2457c5; --identity: #c2185b;
+    --accent: #2457c5; --model: #7b3fe4; --mcp: #00897b; --a2a: #e8710a; --backend: #6b7b8c; --test: #2457c5; --identity: #c2185b; --db: #a1662f;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #111418; --card: #1a1e24; --ink: #e6e8eb; --muted: #9aa3ae; --line: #2c323a; --box: #151920;
       --pass: #5fd47e; --pass-bg: #163322; --fail: #ff7b72; --fail-bg: #3a1a1a; --run: #f0c060; --run-bg: #3a2f12;
-      --accent: #7aa2ff; --model: #b18cff; --mcp: #3fd0bd; --a2a: #ffa057; --backend: #93a4b6; --test: #7aa2ff; --identity: #f48fb1;
+      --accent: #7aa2ff; --model: #b18cff; --mcp: #3fd0bd; --a2a: #ffa057; --backend: #93a4b6; --test: #7aa2ff; --identity: #f48fb1; --db: #e0a96d;
     }
   }
   * { box-sizing: border-box; }
@@ -25,7 +25,7 @@
   h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 26px 0 10px; }
   p { margin: 0; }
   .lead { color: var(--muted); max-width: 90ch; }
-  .why { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 18px 0 6px; }
+  .why { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin: 18px 0 6px; }
   .why .card { border-top: 4px solid var(--c); }
   .why b { display: block; margin-bottom: 4px; }
   .why p { color: var(--muted); font-size: 14px; }
@@ -96,12 +96,22 @@
   ol.steps li.deny { color: var(--fail); }
   ol.steps li .kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--c); margin-right: 6px; }
   .note { margin-top: 10px; font-size: 13px; color: var(--muted); }
+
+  /* Database calls reported by the orders agent */
+  table.tools { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+  table.tools th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--line); padding: 4px 6px; }
+  table.tools td { border-bottom: 1px solid var(--line); padding: 5px 6px; vertical-align: top; }
+  table.tools code { font-size: 12px; overflow-wrap: anywhere; }
+  table.tools .err { color: var(--fail); }
+  .tag { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 99px; background: var(--bg); border: 1px solid var(--line); white-space: nowrap; }
+  .examples { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .examples button { font-size: 13px; padding: 2px 10px; border-radius: 99px; }
 </style>
 </head>
 <body>
 <main>
   <h1>A2A lab test console</h1>
-  <p class="lead">Two agents and an MCP server on Azure Container Apps, with Azure AI Gateway in front of the model and the tools. Each agent acts as a Microsoft Entra agent identity.
+  <p class="lead">Two agents and an MCP server on Azure Container Apps, with Azure AI Gateway in front of the model and the tools, and Cosmos DB behind the MCP server. Each agent acts as a Microsoft Entra agent identity.
     Pick a case to see the path its calls take, then run it against the deployed services. The first run after an idle period is slow, because the apps scale up from zero.</p>
 
   <div class="why">
@@ -119,7 +129,11 @@
     </div>
     <div class="card" style="--c: var(--identity)">
       <b>Each agent is an Entra agent identity</b>
-      <p>The container's managed identity is only the credential of a blueprint. The agent identity holds the rights: Azure roles on the gateway, an app role on the orders agent. One blueprint, three concierge identities, three sets of rights.</p>
+      <p>The container's managed identity is only the credential of a blueprint. The agent identity holds the rights: Azure roles on the gateway, app roles on the orders agent. One blueprint, four concierge identities, four sets of rights.</p>
+    </div>
+    <div class="card" style="--c: var(--db)">
+      <b>The database sits behind MCP tools</b>
+      <p>Agents reach orders only through gateway MCP tools: orders-tools to read, orders-write-tools to change. Only the MCP server's managed identity has a Cosmos DB data role, and the account has no keys. An agent calling Cosmos DB directly gets 403.</p>
     </div>
   </div>
 
@@ -137,8 +151,9 @@
         <div class="bar">
           <button class="primary" id="send">Send</button>
           <label class="muted">Run as <select id="agent"></select></label>
-          <span class="muted">Sample data: orders 1001–1003, ana@example.com, ben@example.com, shipping to DE and BG.</span>
+          <span class="muted">Sample data in Cosmos DB: orders 1001–1003, ana@example.com, ben@example.com. Shipping to DE and BG.</span>
         </div>
+        <div class="examples" id="examples"></div>
         <div id="chat"></div>
       </div>
 
@@ -148,12 +163,13 @@
 
     <aside class="side">
       <div class="card">
-        <svg id="diagram" viewBox="0 0 1000 440" role="img" aria-label="Architecture diagram"></svg>
+        <svg id="diagram" viewBox="0 0 1160 500" role="img" aria-label="Architecture diagram"></svg>
         <div class="legend">
           <span style="--c: var(--model)">Model call</span>
           <span style="--c: var(--mcp)">MCP tool call</span>
           <span style="--c: var(--a2a)">A2A</span>
           <span style="--c: var(--backend)">Gateway to MCP backend</span>
+          <span style="--c: var(--db)">Database call</span>
           <span style="--c: var(--identity)">Entra token</span>
           <span style="--c: var(--test)">Test call</span>
           <span style="--c: var(--fail)">Refused</span>
@@ -175,18 +191,20 @@ const SVG = "http://www.w3.org/2000/svg";
 
 const ZONES = [
   { x: 110, y: 20, w: 875, h: 140, label: "Container Apps environment", lx: 122, ly: 37 },
-  { x: 290, y: 220, w: 505, h: 175, label: "Azure AI Gateway", lx: 783, ly: 387, anchor: "end" },
+  { x: 290, y: 220, w: 550, h: 205, label: "Azure AI Gateway", lx: 828, ly: 417, anchor: "end" },
 ];
 const NODES = {
   you: { x: 10, y: 70, w: 80, h: 56, label: ["You", "browser"] },
   console: { x: 130, y: 70, w: 140, h: 56, label: ["Test console", "external ingress"] },
-  concierge: { x: 345, y: 70, w: 150, h: 56, label: ["Concierge agent", "3 agent identities"] },
-  orders: { x: 565, y: 70, w: 150, h: 56, label: ["Orders agent", "needs Orders.Read"] },
-  mcp: { x: 805, y: 70, w: 150, h: 56, label: ["Shop MCP server", "4 tools, needs key"] },
-  policy: { x: 305, y: 255, w: 150, h: 50, label: ["MCP: policy-tools", "2 tools allowed"] },
-  otools: { x: 625, y: 255, w: 150, h: 50, label: ["MCP: orders-tools", "2 tools allowed"] },
-  alias: { x: 465, y: 330, w: 150, h: 50, label: ["Model alias", "gpt-5-mini"] },
-  foundry: { x: 825, y: 330, w: 130, h: 50, label: ["Foundry", "gpt-5-mini"] },
+  concierge: { x: 345, y: 70, w: 150, h: 56, label: ["Concierge agent", "4 agent identities"] },
+  orders: { x: 565, y: 70, w: 150, h: 56, label: ["Orders agent", "Orders.Read / .Write"] },
+  mcp: { x: 805, y: 70, w: 150, h: 56, label: ["Shop MCP server", "7 tools, needs key"] },
+  cosmos: { x: 1015, y: 70, w: 135, h: 56, label: ["Cosmos DB", "MCP server only"] },
+  policy: { x: 305, y: 245, w: 150, h: 50, label: ["MCP: policy-tools", "2 tools allowed"] },
+  alias: { x: 470, y: 245, w: 150, h: 50, label: ["Model alias", "gpt-5-mini"] },
+  otools: { x: 650, y: 245, w: 178, h: 50, label: ["MCP: orders-tools", "2 read tools"] },
+  owrite: { x: 650, y: 345, w: 178, h: 50, label: ["MCP: orders-write-tools", "3 write tools"] },
+  foundry: { x: 470, y: 440, w: 150, h: 50, label: ["Foundry", "gpt-5-mini"] },
   entra: { x: 15, y: 235, w: 165, h: 56, label: ["Microsoft Entra ID", "agent identities"] },
 };
 // Edge ids are "<from>-<to>", matching the steps that the server sends.
@@ -194,23 +212,28 @@ const EDGES = {
   "you-console": { d: "M90,98 L130,98", kind: "test" },
   "console-concierge": { d: "M270,98 L345,98", kind: "test" },
   "concierge-orders": { d: "M495,98 L565,98", kind: "a2a", label: [530, 82, "A2A"] },
-  "concierge-policy": { d: "M410,126 L386,255", kind: "mcp" },
-  "concierge-alias": { d: "M440,126 L520,330", kind: "model" },
-  "orders-alias": { d: "M630,126 L560,330", kind: "model" },
-  "orders-otools": { d: "M660,126 L690,255", kind: "mcp" },
-  "otools-mcp": { d: "M740,255 L860,126", kind: "backend" },
-  "policy-mcp": { d: "M380,305 L380,412 L972,412 L972,98 L955,98", kind: "backend", label: [680, 430, "backend key"] },
-  "alias-foundry": { d: "M615,355 L825,355", kind: "model", label: [720, 340, "managed identity"] },
+  "concierge-policy": { d: "M410,126 L386,245", kind: "mcp" },
+  "concierge-alias": { d: "M450,126 L520,245", kind: "model" },
+  "orders-alias": { d: "M600,126 L570,245", kind: "model" },
+  "orders-otools": { d: "M690,126 L715,245", kind: "mcp" },
+  "orders-owrite": { d: "M640,126 L638,320 L700,320 L700,345", kind: "mcp", badgeAt: 0.6 },
+  "otools-mcp": { d: "M800,245 L870,126", kind: "backend" },
+  "owrite-mcp": { d: "M828,370 L905,370 L905,126", kind: "backend" },
+  "policy-mcp": { d: "M330,245 L330,205 L940,205 L940,126", kind: "backend", label: [770, 199, "backend key"], badgeAt: 0.2 },
+  "mcp-cosmos": { d: "M955,98 L1015,98", kind: "db", label: [985, 146, "data role"] },
+  "alias-foundry": { d: "M545,295 L545,440", kind: "model", label: [490, 395, "managed identity"] },
   "concierge-entra": { d: "M360,126 L360,172 L95,172 L95,235", kind: "identity", label: [305, 166, "token exchange"] },
   "orders-entra": { d: "M590,126 L590,190 L135,190 L135,235", kind: "identity", badgeAt: 0.08 }, // badge near the orders agent, clear of the crossings
+  "orders-cosmos": { d: "M700,70 C700,6 1082,6 1082,70", kind: "db", hidden: true },
   "console-entra": { d: "M160,126 L160,235", kind: "test", hidden: true },
   "console-orders": { d: "M200,70 C200,34 640,34 640,70", kind: "test", hidden: true },
   "console-mcp": { d: "M200,70 C200,24 880,24 880,70", kind: "test", hidden: true },
-  "console-policy": { d: "M200,126 L200,280 L305,280", kind: "test", hidden: true },
-  "console-alias": { d: "M200,126 L200,355 L465,355", kind: "test", hidden: true },
-  "console-otools": { d: "M200,126 L200,200 L700,200 L700,255", kind: "test", hidden: true },
+  "console-policy": { d: "M200,126 L200,270 L305,270", kind: "test", hidden: true },
+  "console-alias": { d: "M200,126 L200,320 L520,320 L520,295", kind: "test", hidden: true },
+  "console-otools": { d: "M200,126 L200,213 L690,213 L690,245", kind: "test", hidden: true },
+  "console-owrite": { d: "M200,126 L200,370 L650,370", kind: "test", hidden: true },
 };
-const KIND_LABEL = { model: "Model", mcp: "MCP", a2a: "A2A", backend: "Backend", test: "Test", identity: "Entra" };
+const KIND_LABEL = { model: "Model", mcp: "MCP", a2a: "A2A", backend: "Backend", test: "Test", identity: "Entra", db: "Database" };
 const color = (kind) => `var(--${kind})`;
 
 function el(tag, attrs, parent) {
@@ -323,6 +346,7 @@ function setFlowResult(r, token = playToken) {
 // ---------- The cases ----------
 
 const results = {};
+const REPORTED_NOTE = "Built from what the agents report: the concierge's own counts, and the orders agent's tool calls with their database results (an A2A data part).";
 const ORDER_NOTE = "The model decides which tools to call, so a run can skip or repeat a step. The trace in Application Insights shows what really happened.";
 
 function renderScore() {
@@ -338,6 +362,7 @@ function renderResult(card, r) {
   $(".actual", card).textContent = `${r.actual} (${(r.ms / 1000).toFixed(1)} s)`;
   $(".out", card).innerHTML =
     (r.summary ? `<div class="summary">${esc(r.summary)}</div>` : "") +
+    toolTable(r.detail) +
     (r.detail != null ? `<details><summary>Response</summary><pre>${esc(JSON.stringify(r.detail, null, 2))}</pre></details>` : "");
 }
 
@@ -366,6 +391,10 @@ async function runCase(c, card) {
   results[c.id] = r;
   renderResult(card, r);
   setFlowResult(r, token);
+  // A case that went through the concierge: replay the path its calls really took, from what the agents reported.
+  if (token === playToken && r.detail?.a2a_calls?.some((h) => h.orders_agent)) {
+    showFlow(`${c.title}: what really happened`, chatFlow(r.detail), { note: REPORTED_NOTE, result: r });
+  }
   button.disabled = false;
   renderScore();
 }
@@ -443,14 +472,79 @@ function chatFlow(r) {
       continue;
     }
     steps.push({ edge: "concierge-orders", text: `A2A to the orders agent with that token, ${h.state} in ${(h.ms / 1000).toFixed(1)} s. It asked: “${h.question}”` });
-    steps.push({ edge: "orders-entra", text: "The orders agent checked the token's Orders.Read role, then did its own token exchange as orders-agent." });
-    steps.push({ edge: "orders-alias", text: "It called the model as orders-agent." });
-    steps.push({ edge: "orders-otools", text: "It looked the data up through orders-tools." });
-    steps.push({ edge: "otools-mcp", text: `The gateway called the MCP server. The orders agent answered: “${h.answer}”` });
+    const o = h.orders_agent;
+    if (!o) {
+      steps.push({ edge: "orders-entra", text: "The orders agent checked the token's Orders.Read role, then did its own token exchange as orders-agent." });
+      steps.push({ edge: "orders-alias", text: "It called the model as orders-agent." });
+      steps.push({ edge: "orders-otools", text: "It looked the data up through orders-tools." });
+      steps.push({ edge: "otools-mcp", text: `The gateway called the MCP server. The orders agent answered: “${h.answer}”` });
+      continue;
+    }
+    const canWrite = o.tool_servers.includes("orders-write-tools");
+    steps.push({ edge: "orders-entra", text: `The orders agent saw roles ${o.caller.roles.join(", ") || "none"}, so this run gets ${o.tool_servers.join(" and ")}` +
+      `${canWrite ? "" : " only: no write tools"}. It acts as ${o.acting_as} towards the gateway.` });
+    steps.push({ edge: "orders-alias", text: `${plural(o.model_calls, "model call")} as ${o.acting_as}, ${o.tokens} tokens.` });
+    for (const t of o.tool_calls) {
+      const write = t.server === "orders-write-tools";
+      const res = toolResult(t.result);
+      steps.push({ edge: write ? "orders-owrite" : "orders-otools", text: `${t.tool}(${argText(t.args)}) on ${t.server}.` });
+      steps.push({ edge: write ? "owrite-mcp" : "otools-mcp", text: "The gateway checked orders-agent's Tools User role and forwarded the call with the backend key." });
+      if (res.db) {
+        steps.push({ edge: "mcp-cosmos", deny: Boolean(res.error),
+          text: `Cosmos DB: ${res.db.operation}, ${res.db.status ?? ""}${res.db.request_units != null ? `, ${res.db.request_units} RU` : ""}, as ${res.db.as}. ` +
+            (res.error ? `Refused: ${res.error}${res.db.refused_by ? ` (${res.db.refused_by})` : ""}.` : `Result: ${resultText(res)}`) });
+      } else if (res.error) {
+        steps.push({ edge: write ? "owrite-mcp" : "otools-mcp", deny: true, text: `The call failed before the database: ${res.error}` });
+      }
+    }
+    if (!canWrite && !o.tool_calls.some((t) => t.server === "orders-write-tools")) {
+      steps.push({ edge: "orders-owrite", deny: true, text: "No write tool was offered to this run, so nothing reached orders-write-tools or the database for a change." });
+    }
+    steps.push({ edge: "concierge-orders", text: `The orders agent answered: “${h.answer}”` });
   }
   if (!policyCalls && !a2a.length) steps.push({ edge: "concierge-alias", text: "The model answered without any tools." });
   return steps;
 }
+
+// ---------- The orders agent's tool calls, and what each did in the database ----------
+
+function toolResult(result) {
+  if (typeof result === "string") { try { return JSON.parse(result); } catch { return { text: result }; } }
+  return result || {};
+}
+const argText = (args) => Object.entries(args || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ");
+function resultText(res) {
+  if (res.order) return `order ${res.order.id}, ${res.order.status}, ${res.order.total_eur} EUR`;
+  if (res.orders) return `${res.orders.length} orders: ${res.orders.map((x) => `${x.order_id} (${x.status})`).join(", ")}`;
+  if (res.deleted) return `order ${res.deleted} deleted`;
+  return JSON.stringify(res).slice(0, 160);
+}
+
+function toolTable(body) {
+  const rows = (body?.a2a_calls || []).flatMap((h) => (h.orders_agent?.tool_calls || []).map((t) => [h, t]));
+  const reports = (body?.a2a_calls || []).filter((h) => h.orders_agent);
+  if (!reports.length) return "";
+  const head = reports.map((h) => `Caller roles <b>${esc(h.orders_agent.caller.roles.join(", ") || "none")}</b> → tool servers <b>${esc(h.orders_agent.tool_servers.join(", "))}</b>`).join("<br>");
+  const body_ = rows.map(([, t]) => {
+    const res = toolResult(t.result);
+    const db = res.db ? `${esc(res.db.operation)} · ${esc(res.db.status ?? "")}${res.db.request_units != null ? ` · ${esc(res.db.request_units)} RU` : ""}` : "–";
+    return `<tr><td><span class="tag">${esc(t.server)}</span></td><td><code>${esc(t.tool)}(${esc(argText(t.args))})</code></td>
+      <td>${db}</td><td class="${res.error ? "err" : ""}">${esc(res.error || resultText(res))}</td></tr>`;
+  }).join("");
+  return `<div class="summary">${head}</div>` + (rows.length
+    ? `<table class="tools"><tr><th>Gateway MCP server</th><th>Tool call (by orders-agent)</th><th>Cosmos DB</th><th>Result</th></tr>${body_}</table>`
+    : `<div class="note">The orders agent made no tool calls.</div>`);
+}
+
+const EXAMPLES = [
+  ["Read", "Which orders does ana@example.com have?"],
+  ["Create", "Create an order for ana@example.com worth 30 EUR."],
+  ["Update", "Mark order 1002 as paid."],
+  ["Delete, refused by the tool", "Delete order 1001."],
+  ["Mixed", "What did ben@example.com order, and how much is standard shipping to Bulgaria?"],
+];
+$("#examples").innerHTML = EXAMPLES.map(([k], i) => `<button data-i="${i}">${esc(k)}</button>`).join("");
+for (const b of $("#examples").querySelectorAll("button")) b.onclick = () => { $("#message").value = EXAMPLES[b.dataset.i][1]; };
 
 $("#send").onclick = async (e) => {
   const message = $("#message").value.trim();
@@ -470,12 +564,12 @@ $("#send").onclick = async (e) => {
     $("#chat").innerHTML =
       `<div class="summary"><span class="badge ${r.status === 200 ? "pass" : "fail"}">${esc(r.status)}</span>
          ${esc(usage)} · ${(r.console_ms / 1000).toFixed(1)} s</div>` +
-      `<div class="answer">${esc(r.answer || r.error)}</div>` +
+      `<div class="answer">${esc(r.answer || r.error)}</div>` + toolTable(r) +
       `<details><summary>Response</summary><pre>${esc(JSON.stringify(r, null, 2))}</pre></details>`;
     if (card.classList.contains("selected")) {
       const a2a = (r.a2a_calls || []).length;
       showFlow("Your question", chatFlow(r), {
-        note: "Built from what the concierge reports. The orders agent's own model and tool calls aren't reported back: see the trace in Application Insights.",
+        note: REPORTED_NOTE,
         result: { passed: r.status === 200, actual: `${r.status}, ${a2a} A2A ${a2a === 1 ? "call" : "calls"}`, ms: r.console_ms },
       });
     }

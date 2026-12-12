@@ -175,3 +175,48 @@ def setup_telemetry(service_name: str) -> None:
         os.environ.setdefault("OTEL_SERVICE_NAME", service_name)
         configure_azure_monitor()
     Agent.instrument_all()
+
+
+# ---------- A direct call to the database, to show that it fails ----------
+# Agents don't need this: they reach orders through the gateway's MCP tools. The lab uses it to show that an agent
+# identity can get an Entra token for Cosmos DB, and that Cosmos DB still refuses it, because only the MCP server's
+# managed identity holds a data-plane role.
+
+COSMOS_ENDPOINT = os.getenv("COSMOS_ENDPOINT", "")
+
+
+def cosmos_scope() -> str:
+    """The token audience of the Cosmos DB account: https://<account>.documents.azure.com/.default."""
+    host = httpx2.URL(COSMOS_ENDPOINT).host
+    return f"https://{host}/.default"
+
+
+async def read_order_directly(token: str, order_id: str = "1001") -> dict:
+    """GET one order from the Cosmos DB REST API with an Entra token, skipping the MCP server and the gateway."""
+    from email.utils import formatdate
+    from urllib.parse import quote
+
+    url = f"{COSMOS_ENDPOINT.rstrip('/')}/dbs/shop/colls/orders/docs/{order_id}"
+    headers = {
+        "Authorization": quote(f"type=aad&ver=1.0&sig={token}", safe=""),
+        "x-ms-date": formatdate(usegmt=True),
+        "x-ms-version": "2018-12-31",
+        "x-ms-documentdb-partitionkey": f'["{order_id}"]',
+    }
+    async with httpx2.AsyncClient(timeout=20) as client:
+        response = await client.get(url, headers=headers)
+    try:
+        body = response.json()
+    except ValueError:
+        body = response.text[:500]
+    # Cosmos DB puts the reason in "Errors" (RBAC refusals) or "message" (most other errors).
+    if isinstance(body, dict):
+        message = " ".join(body.get("Errors", [])) or body.get("message", "")
+    else:
+        message = str(body)
+    return {
+        "url": url,
+        "status": response.status_code,
+        "substatus": response.headers.get("x-ms-substatus"),  # 5302: blocked by data-plane RBAC
+        "message": message.split("\r\n")[0][:600],
+    }

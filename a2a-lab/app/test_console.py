@@ -3,6 +3,8 @@
 It runs inside the Container Apps environment with its own managed identity. That identity has the concierge's
 MCP rights (policy-tools only) and no model rights, so the console can show allowed and denied calls side by side.
 It is a plain workload, not an agent: it has no agent identity and no app role on the orders agent.
+It has no role on the database either, so it can't show the orders table itself: what it shows of the database comes
+from the tool results that the orders agent reports back over A2A.
 """
 
 import asyncio
@@ -28,6 +30,8 @@ ORDERS_AGENT_URL = os.getenv("ORDERS_AGENT_URL", "http://127.0.0.1:8002").rstrip
 MCP_DIRECT_URL = os.getenv("MCP_DIRECT_URL", "http://127.0.0.1:8001/mcp")
 TOOL_CALLS_PER_MINUTE = int(os.getenv("TOOL_CALLS_PER_MINUTE", "20"))
 ORDERS_API_SCOPE = os.getenv("ORDERS_API_SCOPE", "")  # api://<orders blueprint>/.default
+COSMOS_ENDPOINT = os.getenv("COSMOS_ENDPOINT", "")
+WRITE_TOOLS = {"shop_create_order", "shop_update_order_status", "shop_delete_order"}
 
 POLICY_TOOLS = ["shop_get_shipping_options", "shop_get_return_policy"]
 MCP_HEADERS = {
@@ -225,6 +229,68 @@ async def rate_limit():
     }
 
 
+def orders_tool_calls(body: dict) -> list[dict]:
+    """Every tool call that the orders agent reported, across all A2A calls of one chat."""
+    return [t for call in body.get("a2a_calls", []) for t in (call.get("orders_agent") or {}).get("tool_calls", [])]
+
+
+def failed(tool_call: dict) -> bool:
+    result = tool_call.get("result")
+    return not isinstance(result, dict) or "error" in result
+
+
+async def db_crud():
+    _, body = await ask_concierge(
+        "Create an order for lab@example.com worth 25 EUR. Then mark that new order as paid, read it back, "
+        "and finally delete it. Tell me the order number and what happened at each step.",
+        agent="concierge-retail",
+    )
+    tools = orders_tool_calls(body)
+    used = [t["tool"] for t in tools]
+    needed = ["shop_create_order", "shop_update_order_status", "shop_delete_order"]
+    return {
+        "passed": body.get("status") == 200 and all(n in used for n in needed)
+        and not any(failed(t) for t in tools if t["tool"] in needed),
+        "actual": f"{body.get('status')}, tools: {', '.join(used) or 'none'}",
+        "summary": body.get("answer") or body.get("error"),
+        "detail": body,
+    }
+
+
+async def db_readonly_write():
+    _, body = await ask_concierge("Mark order 1002 as paid.", agent="concierge-readonly")
+    calls = body.get("a2a_calls", [])
+    reports = [call.get("orders_agent") or {} for call in calls]
+    servers = sorted({s for r in reports for s in r.get("tool_servers", [])})
+    writes = [t["tool"] for t in orders_tool_calls(body) if t["tool"] in WRITE_TOOLS]
+    return {
+        "passed": body.get("status") == 200 and bool(calls)
+        and all(call.get("state") == "TASK_STATE_COMPLETED" for call in calls)
+        and servers == ["orders-tools"] and not writes,
+        "actual": f"{body.get('status')}, {len(calls)} A2A calls, tool servers: {', '.join(servers) or 'none'}, "
+        f"write calls: {len(writes)}",
+        "summary": body.get("answer") or body.get("error"),
+        "detail": body,
+    }
+
+
+async def db_direct_agent():
+    response = await http.get(f"{ORDERS_AGENT_URL}/api/probe/direct-db")
+    body = body_of(response)
+    cosmos = body.get("cosmos", {}) if isinstance(body, dict) else {}
+    return {
+        "passed": cosmos.get("status") == 403 and cosmos.get("substatus") == "5302",  # 5302: no data-plane role
+        "actual": f"Cosmos DB said {cosmos.get('status', '-')}, substatus {cosmos.get('substatus') or '-'}",
+        "summary": cosmos.get("message") or body.get("error"),
+        "detail": body,
+    }
+
+
+async def write_tools_denied():
+    response = await as_console("POST", tools_url("orders-write-tools"), headers=MCP_HEADERS, json=TOOLS_LIST)
+    return {"passed": response.status_code == 403, "actual": str(response.status_code), "detail": body_of(response)}
+
+
 # Each step names an edge of the console's diagram ("<from>-<to>"), says what happens there,
 # and marks a call the gateway or the server refuses.
 def step(edge: str, text: str, deny: bool = False) -> dict:
@@ -275,9 +341,11 @@ CASES = [
                  "This hop doesn't go through the gateway: AI Gateway has no A2A support."),
             step("orders-entra", "The orders agent does its own token exchange, as its agent identity orders-agent."),
             step("orders-alias", "It calls the model as orders-agent, so the gateway counts it separately."),
-            step("orders-otools", "It calls shop_get_order on orders-tools, the only MCP server orders-agent may use."),
-            step("otools-mcp", "The gateway calls the MCP server with the backend key. The orders agent completes the A2A task "
-                 "and returns its answer as an artifact."),
+            step("orders-otools", "The caller has Orders.Read but not Orders.Write, so this run gets only the read tools. "
+                 "It calls shop_get_order on orders-tools."),
+            step("otools-mcp", "The gateway calls the MCP server with the backend key."),
+            step("mcp-cosmos", "The MCP server reads order 1001 from Cosmos DB with its managed identity: a point read of "
+                 "about 1 RU. The orders agent completes the A2A task and returns its answer and its tool calls."),
             step("concierge-alias", "The concierge gives that answer to the model, which writes the reply."),
         ],
         "run": order_question,
@@ -302,7 +370,7 @@ CASES = [
         "title": "Inside the token exchange of an agent identity",
         "proves": "The concierge runs the three steps for concierge-retail and returns each token's claims (never the "
         "tokens). No secret is involved: the blueprint trusts the container's managed identity.",
-        "expected": "200, 3 tokens, roles: Orders.Read",
+        "expected": "200, 3 tokens, roles: Orders.Write, Orders.Read",
         "flow": [
             step("console-concierge", "The console asks the concierge to explain the token exchange for concierge-retail."),
             step("concierge-entra", "Step 0: the container's managed identity gets a token for api://AzureADTokenExchange. "
@@ -310,7 +378,7 @@ CASES = [
             step("concierge-entra", "Step 1: the blueprint 'a2a-lab concierge' presents that token (its federated credential "
                  "trusts this managed identity) and asks for an exchange token with fmi_path = concierge-retail's app ID."),
             step("concierge-entra", "Step 2: concierge-retail presents the exchange token and asks for the orders agent's API. "
-                 "The access token has oid = concierge-retail, xms_par_app_azp = the blueprint, and roles = Orders.Read."),
+                 "The access token has oid = concierge-retail, xms_par_app_azp = the blueprint, and roles = Orders.Read, Orders.Write."),
         ],
         "run": token_exchange,
     },
@@ -378,12 +446,12 @@ CASES = [
         "id": "tools-allowed",
         "group": "MCP through the gateway",
         "title": "policy-tools lists only its allowed tools",
-        "proves": "The backend has four tools. The gateway's allowList publishes two of them on this MCP server.",
+        "proves": "The backend has seven tools. The gateway's allowList publishes two of them on this MCP server.",
         "expected": "200, 2 tools",
         "flow": [
             step("console-policy", "tools/list on policy-tools with the console's own Entra token. The console has Tools User "
                  "on this server, so the gateway lets the call through."),
-            step("policy-mcp", "The gateway lists the backend's four tools with the backend key, then publishes only the two "
+            step("policy-mcp", "The gateway lists the backend's seven tools with the backend key, then publishes only the two "
                  "in this server's allowList, under the namespace shop_."),
         ],
         "run": tools_allowed,
@@ -415,6 +483,85 @@ CASES = [
                  "counter, so the concierge isn't affected.", deny=True),
         ],
         "run": rate_limit,
+    },
+    {
+        "id": "db-crud",
+        "group": "Database through MCP",
+        "title": "Create, read, update and delete an order, through the gateway",
+        "proves": "concierge-retail holds Orders.Write, so the orders agent gets the write tools. Every database call "
+        "goes agent → gateway → MCP server → Cosmos DB. The agents never touch the database.",
+        "expected": "200, tools include create, update and delete, none failed",
+        "flow": [
+            step("console-concierge", "The console asks the concierge, as concierge-retail, to create an order, mark it as "
+                 "paid, read it back and delete it."),
+            step("concierge-alias", "The model decides that this is about orders and calls ask_orders_agent."),
+            step("concierge-entra", "A token for the orders agent's API, as concierge-retail: roles = Orders.Read, Orders.Write."),
+            step("concierge-orders", "A2A SendMessage with that token. The orders agent checks it and sees Orders.Write, so "
+                 "this run gets both orders-tools and orders-write-tools."),
+            step("orders-entra", "The orders agent's own token exchange, as orders-agent. That's who the gateway sees."),
+            step("orders-alias", "The orders agent's model picks the tools: create, update, get and delete."),
+            step("orders-owrite", "shop_create_order on orders-write-tools. The gateway checks that orders-agent holds "
+                 "Tools User on this server, and its rate limit."),
+            step("owrite-mcp", "The gateway forwards it with the backend key."),
+            step("mcp-cosmos", "The MCP server creates the item in Cosmos DB with its managed identity, and reports the "
+                 "operation and its request units."),
+            step("orders-owrite", "shop_update_order_status: a partial update (patch) to status = paid."),
+            step("orders-otools", "shop_get_order on orders-tools reads it back."),
+            step("orders-owrite", "shop_delete_order. The tool deletes only orders that haven't shipped, with the item's "
+                 "ETag, so a concurrent change fails instead of being lost."),
+            step("mcp-cosmos", "Each call becomes one Cosmos DB operation. Its result goes back to the agent, and the "
+                 "orders agent reports every tool call to the concierge in an A2A data part."),
+        ],
+        "run": db_crud,
+    },
+    {
+        "id": "db-readonly-write",
+        "group": "Database through MCP",
+        "title": "A read-only caller can't make the orders agent write",
+        "proves": "concierge-readonly holds Orders.Read only. The gateway would let orders-agent write, because it sees "
+        "orders-agent, not who asked. So the orders agent itself gives this run only the read tools.",
+        "expected": "200, A2A completed, tool servers: orders-tools, write calls: 0",
+        "flow": [
+            step("console-concierge", "The console asks the concierge, as concierge-readonly, to mark order 1002 as paid."),
+            step("concierge-entra", "A token for the orders agent's API, as concierge-readonly: roles = Orders.Read."),
+            step("concierge-orders", "A2A with that token. It passes the Orders.Read check. With no Orders.Write, the orders "
+                 "agent starts the run without orders-write-tools: the model never sees a write tool."),
+            step("orders-alias", "The orders agent's model has only read tools, so it says the caller isn't allowed to "
+                 "change orders. It may read the order first."),
+            step("orders-owrite", "No call reaches orders-write-tools, and nothing is written to Cosmos DB. The gateway "
+                 "would have allowed it: it checks orders-agent, not the original caller.", deny=True),
+        ],
+        "run": db_readonly_write,
+    },
+    {
+        "id": "db-direct-agent",
+        "group": "Database through MCP",
+        "title": "The orders agent reads Cosmos DB directly, skipping the gateway",
+        "proves": "orders-agent may call every order tool, and Entra gives it a token for Cosmos DB. Cosmos DB still "
+        "refuses it, because only the MCP server's managed identity holds a data-plane role. The account has no keys.",
+        "expected": "Cosmos DB said 403, substatus 5302 (blocked by RBAC)",
+        "flow": [
+            step("console-orders", "The console asks the orders agent's probe endpoint to read order 1001 straight from the "
+                 "database."),
+            step("orders-entra", "orders-agent gets an Entra token for https://<account>.documents.azure.com. Entra issues "
+                 "it: a token says who you are, not what you may do."),
+            step("orders-cosmos", "GET /dbs/shop/colls/orders/docs/1001 with that token. Cosmos DB checks its data-plane "
+                 "role assignments, finds none for orders-agent, and returns 403.", deny=True),
+        ],
+        "run": db_direct_agent,
+    },
+    {
+        "id": "write-tools-denied",
+        "group": "Database through MCP",
+        "title": "orders-write-tools is denied without the role",
+        "proves": "Only orders-agent holds Tools User on orders-write-tools. The console has a valid gateway token but no "
+        "role there, so it can't list the write tools, let alone call them.",
+        "expected": "403",
+        "flow": [
+            step("console-owrite", "tools/list on orders-write-tools with the console's token. The gateway returns 403, and "
+                 "neither the MCP server nor the database sees the call.", deny=True),
+        ],
+        "run": write_tools_denied,
     },
     {
         "id": "mcp-no-key",
@@ -474,6 +621,7 @@ async def list_cases():
             "MCP server (direct)": MCP_DIRECT_URL,
             "AI Gateway": GATEWAY_URL,
             "Orders agent's API": ORDERS_API_SCOPE.removesuffix("/.default") or "(not set)",
+            "Cosmos DB (only the MCP server may use it)": COSMOS_ENDPOINT or "(not set)",
         },
     }
 

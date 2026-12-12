@@ -133,7 +133,7 @@ The daily token limit keeps model cost to a few cents a day and makes it unlikel
 
 ## Next: agents, A2A and MCP
 
-[a2a-lab](a2a-lab/README.md) adds two agents and an MCP server on Container Apps, and shows which agent traffic goes through the gateway and which doesn't.
+[a2a-lab](a2a-lab/README.md) adds two agents, an MCP server and a Cosmos DB database on Container Apps. It shows which agent traffic goes through the gateway and which doesn't, and how agents change data only through gateway MCP tools.
 
 ## Learn more
 

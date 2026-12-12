@@ -9,11 +9,12 @@
 It is safe to run again: it finds what exists by display name and only adds what is missing. What it creates:
 
   blueprint "a2a-lab concierge"  trusts the concierge app's managed identity (federated identity credential)
-    agent identity concierge-retail      Orders.Read on the orders agent
-    agent identity concierge-partner     no Orders.Read
+    agent identity concierge-retail      Orders.Read and Orders.Write on the orders agent
+    agent identity concierge-readonly    Orders.Read only
+    agent identity concierge-partner     no app role
     agent identity concierge-unapproved  nothing at all (and no Azure roles, see infra.bicep)
   blueprint "a2a-lab orders"     trusts the orders app's managed identity, and is the orders agent's API:
-                                 api://<app id>, with the app role Orders.Read
+                                 api://<app id>, with the app roles Orders.Read and Orders.Write
     agent identity orders-agent
 
 Graph objects aren't Azure resources, so Bicep can't create them here. The Azure role grants (who may call the
@@ -38,16 +39,24 @@ BLUEPRINTS = {
     "concierge": {
         "name": "a2a-lab concierge",
         "identity_output": "conciergePrincipalId",
-        "agents": ["concierge-retail", "concierge-partner", "concierge-unapproved"],
+        "agents": ["concierge-retail", "concierge-readonly", "concierge-partner", "concierge-unapproved"],
     },
     "orders": {
         "name": "a2a-lab orders",
         "identity_output": "ordersPrincipalId",
         "agents": ["orders-agent"],
-        "app_role": {"value": "Orders.Read", "displayName": "Read orders", "description": "Ask the orders agent about orders."},
+        "app_roles": [
+            {"value": "Orders.Read", "displayName": "Read orders", "description": "Ask the orders agent about orders."},
+            {"value": "Orders.Write", "displayName": "Change orders",
+             "description": "Ask the orders agent to create, change or delete orders."},
+        ],
     },
 }
-ROLE_GRANTS = [("concierge-retail", "orders", "Orders.Read")]  # (agent identity, blueprint whose API, app role)
+ROLE_GRANTS = [  # (agent identity, blueprint whose API, app role)
+    ("concierge-retail", "orders", "Orders.Read"),
+    ("concierge-retail", "orders", "Orders.Write"),
+    ("concierge-readonly", "orders", "Orders.Read"),
+]
 
 token = AzureCliCredential().get_token("https://graph.microsoft.com/.default").token
 http = httpx.Client(headers={"Authorization": f"Bearer {token}", "OData-Version": "4.0"}, timeout=30)
@@ -122,20 +131,17 @@ def ensure_federated_credential(blueprint: dict, tenant: str, principal_id: str)
         graph("POST", path, body)
 
 
-def ensure_api(blueprint: dict, role: dict) -> str:
-    """Makes the blueprint an API (api://<app id>) with one app role that only applications can hold."""
-    roles = blueprint.get("appRoles", [])
-    current = next((r for r in roles if r["value"] == role["value"]), None)
+def ensure_api(blueprint: dict, wanted: list[dict]) -> dict[str, str]:
+    """Makes the blueprint an API (api://<app id>) with app roles that only applications can hold. Returns value -> id."""
+    roles = list(blueprint.get("appRoles", []))
+    missing = [w for w in wanted if not any(r["value"] == w["value"] for r in roles)]
     uri = f"api://{blueprint['appId']}"
-    if current and uri in blueprint.get("identifierUris", []):
-        return current["id"]
-    say(f"  API {uri} with app role {role['value']}: setting")
-    if not current:
-        current = {**role, "id": str(uuid.uuid4()), "allowedMemberTypes": ["Application"], "isEnabled": True}
-        roles = [*roles, current]
-    graph("PATCH", f"/applications/{blueprint['id']}",
-          {"identifierUris": [uri], "api": {"requestedAccessTokenVersion": 2}, "appRoles": roles})
-    return current["id"]
+    if missing or uri not in blueprint.get("identifierUris", []):
+        say(f"  API {uri} with app roles {', '.join(w['value'] for w in wanted)}: setting")
+        roles += [{**w, "id": str(uuid.uuid4()), "allowedMemberTypes": ["Application"], "isEnabled": True} for w in missing]
+        graph("PATCH", f"/applications/{blueprint['id']}",
+              {"identifierUris": [uri], "api": {"requestedAccessTokenVersion": 2}, "appRoles": roles})
+    return {r["value"]: r["id"] for r in roles}
 
 
 def ensure_agent(name: str, blueprint: dict, sponsor: str) -> dict:
@@ -172,15 +178,15 @@ def main(rg: str) -> None:
         blueprint = ensure_blueprint(spec["name"], me["id"])
         principals[key] = ensure_blueprint_principal(blueprint)
         ensure_federated_credential(blueprint, tenant, deployment_output(rg, spec["identity_output"]))
-        if "app_role" in spec:
-            role_ids[key] = ensure_api(blueprint, spec["app_role"])
+        if "app_roles" in spec:
+            role_ids[key] = ensure_api(blueprint, spec["app_roles"])
         out[key] = {"blueprintAppId": blueprint["appId"], "agents": {}}
         for name in spec["agents"]:
             agents[name] = ensure_agent(name, blueprint, me["id"])
             out[key]["agents"][name] = agents[name]["appId"]
             out["objectIds"][name] = agents[name]["id"]
     for agent, api, role in ROLE_GRANTS:
-        ensure_role_grant(agents[agent], principals[api], role_ids[api], f"{role} for {agent}")
+        ensure_role_grant(agents[agent], principals[api], role_ids[api][role], f"{role} for {agent}")
     params = {"$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
               "contentVersion": "1.0.0.0", "parameters": {"agentId": {"value": out}}}
     OUT.write_text(json.dumps(params, indent=2) + "\n")
