@@ -240,6 +240,8 @@ The script raises the model limits to 30 requests a minute and 200,000 tokens a 
 
 **Two kinds of 403 from the gateway.** A missing Azure role returns *"Access denied… Ask an administrator to grant the required Azure role."* A bare `{"statusCode": 403, "message": "Forbidden"}` means something else refused the call, such as an IP filter policy on the gateway. The agents call from the Container Apps environment's outbound IP, not from your laptop, so a call that works from your machine can still fail from the apps.
 
+**A `504` after an idle period.** The MCP server scales to zero, and waking it takes about 20 seconds (scheduling, image pull, startup). The gateway waits about 15 seconds for a backend, then returns `504`. The agents retry the calls that change nothing (`initialize`, `tools/list`) up to three times, 5 seconds apart, and never retry a tool call, so a create can't run twice ([`app/common.py`](app/common.py), `RetryWhileBackendWakes`). If it still fails, the concierge answers `504` with that explanation, not a `500`. For production, set `minReplicas: 1` on the MCP server: a gateway outside the environment shouldn't have to wait for a cold start.
+
 ## Try it
 
 Open the **test console** at the URL in the `consoleUrl` output. Select a case to see its path on the architecture diagram, step by step, with each kind of traffic in its own color. Then run it, or select **Run all cases**. Each case calls the deployed services from inside the environment and shows the expected result, the actual result and the response:

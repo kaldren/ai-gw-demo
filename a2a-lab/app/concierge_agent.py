@@ -155,10 +155,13 @@ async def chat(request: ChatRequest):
     except ModelHTTPError as error:  # the gateway said no to the model call: show it, that's the point of the lab
         result = {"status": error.status_code, "refused_by": "model alias", "error": error.body}
     except Exception as error:  # the gateway said no to the MCP server (it lists tools before the first model call)
-        status = http_status(error) or (refusals[-1]["status"] if refusals else None)
-        if status is None:
-            raise
+        # A refusal (401, 403, 429) or a failure (5xx, for example a 504 while the MCP server wakes up from zero).
+        # Report it with its status instead of crashing: the console shows which hop failed.
+        status = (refusals[-1]["status"] if refusals else None) or http_status(error) or 502
         result = {"status": status, "refused_by": "policy-tools", "error": f"{type(error).__name__}: {error}"[:500]}
+        if status >= 500:
+            result["error"] = (f"The gateway couldn't get an answer from the MCP server ({status}). It scales to zero "
+                               f"and takes about 20 seconds to start: try again. {result['error']}")[:500]
     result["agent"] = {"name": name, "app_id": identity.app_id if identity else None}
     result["a2a_calls"] = hops.a2a_calls
     result["ms"] = round((time.perf_counter() - started) * 1000)

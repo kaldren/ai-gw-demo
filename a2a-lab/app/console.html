@@ -451,7 +451,9 @@ function chatFlow(r) {
   if (r.agent?.app_id) steps.push({ edge: "concierge-entra", text: `Token exchange for ${who}: managed identity, then blueprint, then agent identity.` });
   if (r.status !== 200) {
     const edge = r.refused_by === "policy-tools" ? "concierge-policy" : "concierge-alias";
-    steps.push({ edge, text: `The gateway refused ${who}'s call to ${r.refused_by || "the model alias"} with ${r.status}: it holds no Azure role there.`, deny: true });
+    const why = r.status >= 500 ? "the MCP server behind it didn't answer in time, probably because it was starting from zero. This isn't a permission problem: try again"
+      : r.status === 429 ? "the rate limit for this identity was reached" : "it holds no Azure role there";
+    steps.push({ edge, text: `The gateway refused ${who}'s call to ${r.refused_by || "the model alias"} with ${r.status}: ${why}.`, deny: true });
     return steps;
   }
   const c = r.concierge || {};

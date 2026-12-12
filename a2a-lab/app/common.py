@@ -1,5 +1,6 @@
 """What both agents share: their Entra agent identities, a keyless connection to AI Gateway, and telemetry."""
 
+import asyncio
 import base64
 import json
 import os
@@ -130,11 +131,38 @@ gateway_refusals: ContextVar[list | None] = ContextVar("gateway_refusals", defau
 
 async def _note_refusal(response) -> None:
     refusals = gateway_refusals.get()
-    if refusals is not None and response.status_code in (401, 403, 429):
+    if refusals is not None and (response.status_code in (401, 403, 429) or response.status_code >= 500):
         refusals.append({"status": response.status_code, "url": str(response.url)})
 
 
-_mcp_http = httpx2.AsyncClient(timeout=httpx2.Timeout(60, read=300), event_hooks={"response": [_note_refusal]})
+# The MCP server scales to zero, and waking it takes about 20 seconds: scheduling, image pull, startup. The gateway
+# gives up on the backend after about 15 seconds and answers 504, so the first call after an idle period fails.
+# These MCP methods change nothing, so they are safe to send again while the backend wakes up. Tool calls are never
+# retried: a retried create_order could create two orders.
+SAFE_TO_RETRY = {"initialize", "notifications/initialized", "tools/list"}
+WAKING = {502, 503, 504}
+
+
+class RetryWhileBackendWakes(httpx2.AsyncHTTPTransport):
+    async def handle_async_request(self, request):
+        try:
+            method = json.loads(request.content).get("method")
+        except (ValueError, AttributeError, httpx2.RequestNotRead):
+            method = None
+        for attempt in range(4):
+            response = await super().handle_async_request(request)
+            if method not in SAFE_TO_RETRY or response.status_code not in WAKING or attempt == 3:
+                return response
+            await response.aclose()
+            await asyncio.sleep(5)
+        return response
+
+
+_mcp_http = httpx2.AsyncClient(
+    timeout=httpx2.Timeout(60, read=300),
+    transport=RetryWhileBackendWakes(),
+    event_hooks={"response": [_note_refusal]},
+)
 
 
 def gateway_tools(mcp_server: str, token: TokenProvider = gateway_token) -> MCPToolset:
@@ -143,6 +171,7 @@ def gateway_tools(mcp_server: str, token: TokenProvider = gateway_token) -> MCPT
         f"{GATEWAY_URL}/default/toolservers/{mcp_server}/mcp",
         auth=lambda ctx: token(),  # a fresh bearer token for each agent run
         http_client=_mcp_http,
+        init_timeout=60,  # the default 5 seconds is shorter than the gateway's wait for a backend that is starting
     )
 
 
