@@ -335,14 +335,14 @@ CASES = [
             step("concierge-policy", "The concierge reads the return policy through policy-tools."),
             step("policy-mcp", "The gateway calls the MCP server with the backend key."),
             step("concierge-entra", "A second token, for the orders agent's API (api://<orders blueprint>). Entra puts the "
-                 "app role granted to concierge-retail in it: roles = Orders.Read."),
+                 "app roles granted to concierge-retail in it: roles = Orders.Read, Orders.Write."),
             step("concierge-orders", "The concierge sends an A2A message (JSON-RPC SendMessage) with that bearer token to the "
                  "orders agent's internal URL. The orders agent checks the signature, issuer, audience and the Orders.Read role. "
                  "This hop doesn't go through the gateway: AI Gateway has no A2A support."),
             step("orders-entra", "The orders agent does its own token exchange, as its agent identity orders-agent."),
             step("orders-alias", "It calls the model as orders-agent, so the gateway counts it separately."),
-            step("orders-otools", "The caller has Orders.Read but not Orders.Write, so this run gets only the read tools. "
-                 "It calls shop_get_order on orders-tools."),
+            step("orders-otools", "The caller also has Orders.Write, so this run gets the write tools too, but a question "
+                 "needs only shop_get_order on orders-tools."),
             step("otools-mcp", "The gateway calls the MCP server with the backend key."),
             step("mcp-cosmos", "The MCP server reads order 1001 from Cosmos DB with its managed identity: a point read of "
                  "about 1 RU. The orders agent completes the A2A task and returns its answer and its tool calls."),

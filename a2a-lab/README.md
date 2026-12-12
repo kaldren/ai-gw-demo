@@ -6,14 +6,22 @@ Two agents, one MCP server and a Cosmos DB database on Azure Container Apps, usi
 
 ## Architecture
 
+![An order question, animated: the concierge exchanges a token as concierge-retail, calls the model and policy-tools through the gateway, asks the orders agent over A2A; the orders agent exchanges a token as orders-agent and reads the order through orders-tools, and the MCP server reads Cosmos DB](docs/flow-order.gif)
+
+Each agent works as a **Microsoft Entra Agent ID**, shown on the left: the concierge acts as one of four agent identities from the *concierge blueprint*, the orders agent as `orders-agent` from the *orders blueprint*. The pink arrow is the token exchange that gives the agent that identity. Every later call carries that identity's token, so the gateway, the orders agent and the logs all see the agent, not the container.
+
+> **See it move, and pick the scenario:** open [`docs/flow.html`](docs/flow.html) in a browser (download it, or `open docs/flow.html` in a clone). It has five scenarios: the order question, create/update/read/delete, a read-only caller, agent IDs without rights, and a direct database read. The GIFs in this README are recorded from it. The [test console](#try-it) draws a similar diagram from each case's real calls, naming the agent ID used for each token exchange.
+
+The full picture, with every connection:
+
 ```mermaid
 flowchart LR
     user(["User"]) -- "HTTPS" --> concierge
 
     subgraph cae["Container Apps environment (Consumption)"]
-        concierge["Concierge agent<br/>4 agent identities"]
-        orders["Orders agent<br/>internal ingress,<br/>Orders.Read / Orders.Write"]
-        mcp["Shop MCP server"]
+        concierge["Concierge agent<br/>agent IDs: concierge-retail,<br/>-readonly, -partner, -unapproved"]
+        orders["Orders agent<br/>agent ID: orders-agent<br/>internal ingress"]
+        mcp["Shop MCP server<br/>managed identity, not an agent"]
         console["Test console<br/>external ingress"]
     end
 
@@ -53,16 +61,31 @@ flowchart LR
     mi1["Managed identity<br/>of the concierge app"] -- "federated credential" --> bp1
     mi2["Managed identity<br/>of the orders app"] -- "federated credential" --> bp2
     subgraph entra["Microsoft Entra ID"]
-        bp1["Blueprint<br/>a2a-lab concierge"] --> r["concierge-retail"] & p["concierge-partner"] & u["concierge-unapproved"]
-        bp2["Blueprint<br/>a2a-lab orders<br/>API with app role Orders.Read"] --> o["orders-agent"]
+        bp1["Blueprint<br/>a2a-lab concierge"] --> r["concierge-retail"] & ro["concierge-readonly"] & p["concierge-partner"] & u["concierge-unapproved"]
+        bp2["Blueprint<br/>a2a-lab orders<br/>API with app roles<br/>Orders.Read, Orders.Write"] --> o["orders-agent"]
     end
-    r -. "Orders.Read" .-> bp2
+    r -. "Orders.Read, Orders.Write" .-> bp2
+    ro -. "Orders.Read" .-> bp2
 ```
+
+The five agent identities, and what each may do:
+
+| Agent ID | Blueprint | Used by | Rights |
+|---|---|---|---|
+| `concierge-retail` | a2a-lab concierge | Concierge agent | Model, `policy-tools`, `Orders.Read` and `Orders.Write` on the orders agent |
+| `concierge-readonly` | a2a-lab concierge | Concierge agent | Model, `policy-tools`, `Orders.Read` only |
+| `concierge-partner` | a2a-lab concierge | Concierge agent | Model and `policy-tools`, no app role on the orders agent |
+| `concierge-unapproved` | a2a-lab concierge | Concierge agent | Nothing |
+| `orders-agent` | a2a-lab orders | Orders agent | Model, `orders-tools`, `orders-write-tools`. No database role |
+
+The concierge picks one per request (the console's *Run as* list), to show that one container can hold several agents with different rights. The MCP server is not an agent: it uses its container's managed identity, the only identity with a Cosmos DB data role.
+
+![Agent IDs without rights, animated: concierge-partner gets a token with no roles claim and the orders agent refuses its A2A call with 403; concierge-unapproved gets a token and the gateway refuses its tool call with 403](docs/flow-agent-ids.gif)
 
 | Object | What it is | In this lab |
 |---|---|---|
-| **Blueprint** | An application object for one *kind* of agent. It holds the credential. It needs a **blueprint principal** (a service principal) before it can create agent identities; that isn't created for you. | `a2a-lab concierge`, `a2a-lab orders`. The orders blueprint is also the orders agent's API: `api://<app id>` with the app role `Orders.Read`. |
-| **Agent identity** | A service principal for one agent, created from a blueprint. It has **no credential of its own** and no application object. Roles are granted to it, never to the blueprint. | Three concierge identities in one container, and `orders-agent`. |
+| **Blueprint** | An application object for one *kind* of agent. It holds the credential. It needs a **blueprint principal** (a service principal) before it can create agent identities; that isn't created for you. | `a2a-lab concierge`, `a2a-lab orders`. The orders blueprint is also the orders agent's API: `api://<app id>` with the app roles `Orders.Read` and `Orders.Write`. |
+| **Agent identity** | A service principal for one agent, created from a blueprint. It has **no credential of its own** and no application object. Roles are granted to it, never to the blueprint. | Four concierge identities in one container, and `orders-agent`. |
 | **Credential** | A federated identity credential on the blueprint that trusts a managed identity. No secret exists. | Each container's managed identity. It has no gateway role any more: it only proves which workload is running. |
 | **Sponsor** | The person responsible for the agent. Required. | You, as the user who ran `agent_id.py`. |
 
@@ -78,7 +101,7 @@ The claims that matter in the final token (run the console's token exchange case
 |---|---|---|
 | `oid`, `sub`, `azp` | the agent identity | Who is calling. Role checks, rate limits and logs see the agent, not the container. |
 | `xms_par_app_azp` | the blueprint's app ID | Which blueprint the agent comes from. It was in the gateway's token, but not in the token for the orders agent's own API. |
-| `roles` | `Orders.Read`, or absent | App roles granted to this agent identity on the API in `aud`. |
+| `roles` | `Orders.Read`, `Orders.Write`, or absent | App roles granted to this agent identity on the API in `aud`. |
 | `idtyp` | `app` | An app-only token: the agent acts as itself, not for a user. |
 
 **Two layers of authorization, both per agent identity:**
@@ -109,6 +132,8 @@ Azure roles are granted in [infra.bicep](infra.bicep), because they're on Azure 
 
 The orders are in Cosmos DB for NoSQL (serverless): database `shop`, container `orders`, partition key `/id`. The agents never connect to it. They call MCP tools through the gateway, and the MCP server is the only thing that talks to the database. Why Cosmos DB and not PostgreSQL, and when to propose this pattern: see [STACK.md](STACK.md).
 
+![Create, update, read and delete, animated: concierge-retail's token carries Orders.Write, so the orders agent, as orders-agent, calls the write tools on orders-write-tools; the gateway forwards each call to the MCP server, which writes Cosmos DB with its managed identity](docs/flow-crud.gif)
+
 ```mermaid
 sequenceDiagram
     participant C as Concierge<br/>(concierge-retail)
@@ -136,6 +161,8 @@ sequenceDiagram
 | `allowList` on each gateway MCP server | AI Gateway | Is the tool published on this server? | The tool isn't listed |
 | Rules inside the tool | MCP server | Is this change valid? Status from a fixed list, no deleting a shipped order, ETag on delete | An `error` in the tool result |
 | Data-plane role on the container | Cosmos DB | May this identity read or write these items? | `403` from Cosmos DB |
+
+![Refused writes, animated: concierge-readonly asks for a change, and the orders agent runs without the write tools; then orders-agent reads Cosmos DB directly and gets 403, substatus 5302](docs/flow-refused-writes.gif)
 
 **The gateway can't see who asked the orders agent.** It sees `orders-agent`, which holds Tools User on both order servers. If the orders agent always offered every tool, any caller with `Orders.Read` could have it write on their behalf: the *confused deputy* problem. So the orders agent gives a run the write tools only when the caller's token has `Orders.Write` ([`app/orders_agent.py`](app/orders_agent.py), `OrdersAgentExecutor`). The model never sees a tool it may not use. The alternative is to send the caller's identity through to the gateway (on-behalf-of), which [Beyond the demo](STACK.md#beyond-the-demo) discusses.
 

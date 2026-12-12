@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A2A lab flow diagram</title>
+<link rel="icon" href="data:,">
+<!--
+  Animated flow diagram. Edit only the DIAGRAM object (and TIMING if needed); the engine below draws it.
+  Modes:  ?scenario=<id>                  open on one scenario
+          ?record=1[&scenario=a,b]        chrome-less layout for recording; scripts/record.py drives it frame by frame
+  API:    window.flowDiagram.play(id | "all"), .renderAt(ms), .recordLength()
+-->
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #1b1f24; --muted: #5d6673; --line: #e2e5ea; --box: #fbfcfd;
+    --accent: #2457c5; --deny: #c62828;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111418; --card: #1a1e24; --ink: #e6e8eb; --muted: #9aa3ae; --line: #2c323a; --box: #151920; --accent: #7aa2ff; --deny: #ff7b72; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  main { max-width: 1440px; margin: 0 auto; padding: 28px 20px 48px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); margin: 0; max-width: 90ch; }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 14px; }
+  nav button { font: inherit; font-size: 14px; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 99px; padding: 5px 14px; cursor: pointer; }
+  nav button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .stage { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 1000px) { .stage { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .muted { color: var(--muted); font-size: 14px; }
+
+  svg { width: 100%; height: auto; display: block; }
+  .zone { fill: var(--box); stroke: var(--line); stroke-width: 1.5; }
+  .zone-label { fill: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+  .node rect { fill: var(--card); stroke: var(--line); stroke-width: 1.5; transition: stroke .2s; }
+  .node text { fill: var(--ink); font-size: 14px; text-anchor: middle; }
+  .node text.sub { fill: var(--muted); font-size: 11.5px; }
+  .node.on rect { stroke: var(--accent); stroke-width: 2.5; }
+  .node.denied rect { stroke: var(--deny); stroke-width: 2.5; }
+  .edge { fill: none; stroke-width: 2; opacity: .5; transition: opacity .25s, stroke-width .25s; }
+  .edge.hidden { opacity: 0; }
+  svg.playing .edge { opacity: .12; }
+  svg.playing .edge.hidden { opacity: 0; }
+  svg.playing .edge.on { opacity: 1; stroke-width: 3; stroke-dasharray: 8 6; }
+  svg .edge.focus { stroke-width: 5 !important; }
+  .edge-label { font-size: 12px; fill: var(--muted); text-anchor: middle; }
+  .num circle { stroke: var(--card); stroke-width: 2; }
+  .num text { fill: #fff; font-size: 11px; font-weight: 700; text-anchor: middle; dominant-baseline: central; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--muted); margin-top: 8px; }
+  .legend span::before { content: ""; display: inline-block; width: 18px; height: 3px; background: var(--c); vertical-align: middle; margin-right: 6px; border-radius: 2px; }
+
+  .flow-title { font-weight: 700; font-size: 16px; }
+  ol.steps { margin: 10px 0 0; padding: 0; list-style: none; counter-reset: s; }
+  ol.steps li { position: relative; padding: 6px 8px 6px 36px; border-radius: 8px; opacity: .25; transition: opacity .3s, background .2s; font-size: 14px; }
+  ol.steps li.shown { opacity: 1; }
+  ol.steps li.current { background: var(--bg); }
+  ol.steps li::before { counter-increment: s; content: counter(s); position: absolute; left: 6px; top: 6px; width: 22px; height: 22px; border-radius: 50%;
+    background: var(--c); color: #fff; font-size: 12px; font-weight: 700; display: grid; place-items: center; }
+  ol.steps li.deny { color: var(--deny); }
+  .kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--c); margin-right: 6px; }
+  .note { margin-top: 10px; font-size: 13px; color: var(--muted); }
+
+  /* Record mode: one screen, no controls, the current step as a large caption. */
+  body.record main { max-width: none; height: 100vh; padding: 26px 34px 22px; display: flex; flex-direction: column; }
+  body.record nav, body.record #steps-panel { display: none; }
+  body.record .stage { display: flex; flex-direction: column; align-items: stretch; flex: 1; min-height: 0; gap: 12px; }
+  body.record .diagram-card { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  body.record svg { flex: 1; min-height: 0; height: 100%; }
+  body.record h1 { font-size: 26px; }
+  #record-scenario { display: none; font-size: 19px; font-weight: 700; color: var(--accent); margin-top: 2px; }
+  body.record #record-scenario { display: block; }
+  #caption { display: none; align-items: center; gap: 12px; font-size: 18px; min-height: 64px; padding: 10px 16px; }
+  body.record #caption { display: flex; }
+  #caption .num-badge { flex: none; width: 34px; height: 34px; border-radius: 50%; background: var(--c); color: #fff; font-weight: 700; display: grid; place-items: center; }
+  #caption .num-badge:empty { display: none; }
+  #caption.deny { color: var(--deny); }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title"></h1>
+  <p class="subtitle" id="subtitle"></p>
+  <div id="record-scenario"></div>
+  <nav id="nav"></nav>
+  <div class="stage">
+    <div class="card diagram-card">
+      <svg id="diagram" role="img"></svg>
+      <div class="legend" id="legend"></div>
+    </div>
+    <div class="card" id="steps-panel">
+      <div class="flow-title" id="flow-title"></div>
+      <p class="muted" id="flow-summary"></p>
+      <ol class="steps" id="steps"></ol>
+      <p class="note" id="flow-note"></p>
+    </div>
+    <div class="card" id="caption"><span class="num-badge"></span><span class="kind"></span><span class="text"></span></div>
+  </div>
+</main>
+<script>
+// ======================= EDIT THIS: the diagram =======================
+// Coordinates are in viewBox units. Node ids must not contain "-": an edge id is "<from>-<to>".
+// Kinds are the traffic types; each gets a legend entry and a color (light, dark). "deny" is built in (red).
+const DIAGRAM = {
+  title: "A2A lab: agents, MCP tools and Cosmos DB behind Azure AI Gateway",
+  subtitle: "Each agent acts as its own Microsoft Entra Agent ID. Pick a scenario to see which calls go through the gateway, which identity makes each one, and where a call is refused.",
+  viewBox: [1160, 560],
+  kinds: {
+    user: { label: "Request", light: "#2457c5", dark: "#7aa2ff" },
+    identity: { label: "Entra token exchange", light: "#c2185b", dark: "#f48fb1" },
+    model: { label: "Model call", light: "#7b3fe4", dark: "#b18cff" },
+    mcp: { label: "MCP tool call", light: "#00897b", dark: "#3fd0bd" },
+    a2a: { label: "A2A", light: "#e8710a", dark: "#ffa057" },
+    backend: { label: "Gateway to MCP server", light: "#6b7b8c", dark: "#93a4b6" },
+    db: { label: "Database call", light: "#a1662f", dark: "#e0a96d" },
+  },
+  zones: [
+    { x: 110, y: 20, w: 875, h: 140, label: "Container Apps environment", lx: 122, ly: 151 }, // label bottom-left: the arcs use the top
+    { x: 300, y: 220, w: 550, h: 205, label: "Azure AI Gateway", lx: 838, ly: 417, anchor: "end" },
+    { x: 10, y: 190, w: 260, h: 358, label: "Microsoft Entra Agent ID", lx: 22, ly: 207 },
+    { x: 22, y: 218, w: 236, h: 228, label: "Concierge blueprint", lx: 34, ly: 235 },
+    { x: 22, y: 458, w: 236, h: 80, label: "Orders blueprint", lx: 34, ly: 475 },
+  ],
+  nodes: {
+    you: { x: 10, y: 70, w: 80, h: 56, label: ["You", "browser"] },
+    console: { x: 130, y: 70, w: 140, h: 56, label: ["Test console", "runs each case"] },
+    concierge: { x: 345, y: 70, w: 150, h: 56, label: ["Concierge agent", "acts as 4 agent IDs"] },
+    orders: { x: 565, y: 70, w: 150, h: 56, label: ["Orders agent", "agent ID orders-agent"] },
+    mcp: { x: 805, y: 70, w: 150, h: 56, label: ["Shop MCP server", "7 tools, needs key"] },
+    cosmos: { x: 1015, y: 70, w: 135, h: 56, label: ["Cosmos DB", "no keys, RBAC only"] },
+    policy: { x: 315, y: 245, w: 150, h: 50, label: ["MCP: policy-tools", "2 tools allowed"] },
+    alias: { x: 480, y: 245, w: 150, h: 50, label: ["Model alias", "gpt-5-mini"] },
+    otools: { x: 660, y: 245, w: 178, h: 50, label: ["MCP: orders-tools", "2 read tools"] },
+    owrite: { x: 660, y: 345, w: 178, h: 50, label: ["MCP: orders-write-tools", "3 write tools"] },
+    foundry: { x: 480, y: 470, w: 150, h: 50, label: ["Foundry", "gpt-5-mini"] },
+    // The agent identities: service principals without a credential of their own, each created from a blueprint.
+    retail: { x: 35, y: 246, w: 210, h: 42, label: ["concierge-retail", "Orders.Read + Orders.Write"] },
+    readonly: { x: 35, y: 294, w: 210, h: 42, label: ["concierge-readonly", "Orders.Read"] },
+    partner: { x: 35, y: 342, w: 210, h: 42, label: ["concierge-partner", "no app role"] },
+    unapproved: { x: 35, y: 390, w: 210, h: 42, label: ["concierge-unapproved", "no roles at all"] },
+    ordersid: { x: 35, y: 484, w: 210, h: 42, label: ["orders-agent", "Tools User on both order servers"] },
+  },
+  edges: {
+    "you-console": { d: "M90,98 L130,98", kind: "user" },
+    "console-concierge": { d: "M270,98 L345,98", kind: "user" },
+    "concierge-orders": { d: "M495,98 L565,98", kind: "a2a", label: [530, 84, "A2A"] },
+    "concierge-policy": { d: "M410,126 L396,245", kind: "mcp" },
+    "concierge-alias": { d: "M450,126 L530,245", kind: "model" },
+    "orders-alias": { d: "M610,126 L590,245", kind: "model" },
+    "orders-otools": { d: "M690,126 L725,245", kind: "mcp" },
+    "orders-owrite": { d: "M650,126 L650,320 L710,320 L710,345", kind: "mcp", badgeAt: 0.13 },
+    "otools-mcp": { d: "M810,245 L870,126", kind: "backend" },
+    "owrite-mcp": { d: "M838,370 L915,370 L915,126", kind: "backend" },
+    "policy-mcp": { d: "M340,245 L340,205 L950,205 L950,126", kind: "backend", label: [775, 199, "backend key"] },
+    "mcp-cosmos": { d: "M955,98 L1015,98", kind: "db", label: [985, 146, "data role"] },
+    "alias-foundry": { d: "M555,295 L555,470", kind: "model", label: [500, 452, "managed identity"] },
+    // Token exchanges: each agent ends up with a token of the agent identity it acts as. Hidden until used.
+    "concierge-retail": { d: "M360,126 L360,172 L275,172 L275,267 L245,267", kind: "identity", hidden: true, badgeAt: 0.941, label: [318, 166, "token exchange"] },
+    "concierge-readonly": { d: "M360,126 L360,172 L275,172 L275,315 L245,315", kind: "identity", hidden: true, badgeAt: 0.951 },
+    "concierge-partner": { d: "M360,126 L360,172 L275,172 L275,363 L245,363", kind: "identity", hidden: true, badgeAt: 0.957 },
+    "concierge-unapproved": { d: "M360,126 L360,172 L275,172 L275,411 L245,411", kind: "identity", hidden: true, badgeAt: 0.9625 },
+    "orders-ordersid": { d: "M580,126 L580,188 L285,188 L285,505 L245,505", kind: "identity", hidden: true, badgeAt: 0.972 },
+    // Calls outside the normal path: a direct database read and the console's probe.
+    "orders-cosmos": { d: "M700,70 C700,6 1082,6 1082,70", kind: "db", hidden: true },
+    "console-orders": { d: "M200,70 C200,34 640,34 640,70", kind: "user", hidden: true },
+  },
+  scenarios: [
+    {
+      id: "order",
+      title: "Order question: the concierge asks the orders agent over A2A",
+      summary: "“Where is order 1001, and can I still return it?”",
+      steps: [
+        { edge: "you-console", text: "You ask: “Where is order 1001, and can I still return it?”" },
+        { edge: "console-concierge", text: "The console sends the question to the concierge agent." },
+        { edge: "concierge-retail", text: "Token exchange: the container's managed identity, then the concierge blueprint, then the agent ID concierge-retail. No secret anywhere." },
+        { edge: "concierge-alias", text: "The model call carries concierge-retail's token. The gateway checks its Models User role and its limits." },
+        { edge: "alias-foundry", text: "The gateway calls Foundry with its own managed identity. No agent holds a model key." },
+        { edge: "concierge-policy", text: "The concierge reads the return policy through policy-tools." },
+        { edge: "policy-mcp", text: "The gateway forwards the call to the MCP server with the backend key." },
+        { edge: "concierge-orders", text: "Orders aren't its job: it asks the orders agent over A2A, directly, with a token that carries Orders.Read." },
+        { edge: "orders-ordersid", text: "The orders agent checks that role, then exchanges a token for itself, as the agent ID orders-agent." },
+        { edge: "orders-alias", text: "Its model call counts against orders-agent, separately from the concierge." },
+        { edge: "orders-otools", text: "It calls shop_get_order on orders-tools. The gateway sees orders-agent, not the concierge." },
+        { edge: "otools-mcp", text: "The gateway calls the MCP server with the backend key." },
+        { edge: "mcp-cosmos", text: "The MCP server reads order 1001 from Cosmos DB with its managed identity: about 1 RU." },
+      ],
+      note: "Every model call and tool call passes the gateway. The A2A hop doesn't: AI Gateway has no A2A support.",
+    },
+    {
+      id: "crud",
+      title: "Create, update, read and delete an order, through the gateway",
+      summary: "concierge-retail holds Orders.Write, so the orders agent gets the write tools.",
+      steps: [
+        { edge: "console-concierge", text: "As concierge-retail: create an order, mark it as paid, read it back, then delete it." },
+        { edge: "concierge-retail", text: "A token for the orders agent's API, as concierge-retail: roles = Orders.Read, Orders.Write." },
+        { edge: "concierge-orders", text: "A2A with that token. The orders agent sees Orders.Write, so this run gets the write tools too." },
+        { edge: "orders-ordersid", text: "The orders agent exchanges its own token, as orders-agent. That's who the gateway sees." },
+        { edge: "orders-owrite", text: "shop_create_order on orders-write-tools. The gateway checks orders-agent's Tools User role." },
+        { edge: "owrite-mcp", text: "The gateway forwards it with the backend key. No agent ever sees that key." },
+        { edge: "mcp-cosmos", text: "The MCP server creates the item with its managed identity: 201, about 7 RU." },
+        { edge: "orders-owrite", text: "shop_update_order_status: a partial update (patch) to status = paid." },
+        { edge: "orders-otools", text: "shop_get_order on orders-tools reads it back." },
+        { edge: "orders-owrite", text: "shop_delete_order: allowed because it hasn't shipped, and sent with the item's ETag." },
+        { edge: "mcp-cosmos", text: "Each tool call is one Cosmos DB operation. The orders agent reports every call back over A2A." },
+      ],
+      note: "The agents never connect to Cosmos DB. Only the MCP server's managed identity holds a data role.",
+    },
+    {
+      id: "readonly",
+      title: "A read-only caller can't make the orders agent write",
+      summary: "concierge-readonly holds Orders.Read only.",
+      steps: [
+        { edge: "console-concierge", text: "As concierge-readonly: “Mark order 1002 as paid.”" },
+        { edge: "concierge-readonly", text: "A token for the orders agent's API, as concierge-readonly: roles = Orders.Read only." },
+        { edge: "concierge-orders", text: "A2A passes the Orders.Read check. No Orders.Write, so the run starts without the write tools." },
+        { edge: "orders-alias", text: "The model never sees a write tool, so it answers that the caller can't change orders." },
+        { edge: "orders-owrite", text: "Nothing reaches orders-write-tools. The gateway would allow it: it sees orders-agent, not who asked.", deny: true },
+      ],
+      note: "The gateway can't see the original caller, so the orders agent checks it (the confused deputy problem).",
+    },
+    {
+      id: "refused",
+      title: "New agent IDs start with no rights",
+      summary: "Same blueprint, same container, different agent identities.",
+      steps: [
+        { edge: "concierge-partner", text: "Token exchange as concierge-partner. Entra issues a token for the orders agent, with no roles claim." },
+        { edge: "concierge-orders", text: "The orders agent finds no Orders.Read in the token and refuses the A2A call: 403.", deny: true },
+        { edge: "concierge-unapproved", text: "Token exchange as concierge-unapproved. Every agent identity gets a token; that authorizes nothing." },
+        { edge: "concierge-policy", text: "It holds no Azure role on policy-tools, so the gateway refuses the call: 403.", deny: true },
+      ],
+      note: "A token says who the agent is. The roles granted to that agent ID decide what it may do.",
+    },
+    {
+      id: "direct",
+      title: "An agent goes straight to Cosmos DB: refused",
+      summary: "orders-agent may call every order tool, but it has no database role.",
+      steps: [
+        { edge: "console-orders", text: "The console calls the orders agent's probe: read order 1001 straight from Cosmos DB." },
+        { edge: "orders-ordersid", text: "orders-agent gets an Entra token for Cosmos DB. Entra issues it: a token proves identity, not rights." },
+        { edge: "orders-cosmos", text: "Cosmos DB finds no data-plane role for orders-agent: 403, substatus 5302. The account has no keys either.", deny: true },
+      ],
+      note: "Even you, as Owner of the resource group, get 403: control-plane rights don't include the data.",
+    },
+  ],
+};
+// Milliseconds: before the first step, between steps, and after the last step. Long enough to read each caption.
+const TIMING = { intro: 900, step: 2600, hold: 3200 };
+// ======================= Engine: no edits needed below =======================
+
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const SVG = "http://www.w3.org/2000/svg";
+const params = new URLSearchParams(location.search);
+const RECORD = params.has("record");
+const colorOf = (kind) => (kind === "deny" ? "var(--deny)" : `var(--k-${kind})`);
+const kindOf = (step) => (step.deny ? "deny" : DIAGRAM.edges[step.edge]?.kind);
+const labelOf = (step) => (step.deny ? "Refused" : DIAGRAM.kinds[kindOf(step)]?.label || "");
+
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+const svg = $("#diagram");
+const nodeEls = {}, edgeEls = {};
+let numLayer;
+
+function draw() {
+  document.title = DIAGRAM.title;
+  $("#title").textContent = DIAGRAM.title;
+  $("#subtitle").textContent = DIAGRAM.subtitle || "";
+  svg.setAttribute("viewBox", `0 0 ${DIAGRAM.viewBox[0]} ${DIAGRAM.viewBox[1]}`);
+  svg.setAttribute("aria-label", DIAGRAM.title);
+  // Kind colors become CSS variables, with a dark-mode variant.
+  const vars = (mode) => Object.entries(DIAGRAM.kinds).map(([k, v]) => `--k-${k}: ${v[mode] || v.light};`).join(" ");
+  document.head.insertAdjacentHTML("beforeend",
+    `<style>:root { ${vars("light")} } @media (prefers-color-scheme: dark) { :root { ${vars("dark")} } }</style>`);
+
+  const defs = el("defs", {}, svg);
+  for (const kind of [...Object.keys(DIAGRAM.kinds), "deny"]) {
+    const m = el("marker", { id: `arrow-${kind}`, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto-start-reverse" }, defs);
+    el("path", { d: "M0,0 L10,5 L0,10 z", fill: colorOf(kind) }, m);
+  }
+  for (const z of DIAGRAM.zones || []) {
+    el("rect", { class: "zone", x: z.x, y: z.y, width: z.w, height: z.h, rx: 12 }, svg);
+    el("text", { class: "zone-label", x: z.lx, y: z.ly, "text-anchor": z.anchor || "start" }, svg).textContent = z.label;
+  }
+  for (const [id, e] of Object.entries(DIAGRAM.edges)) {
+    edgeEls[id] = el("path", { class: "edge" + (e.hidden ? " hidden" : ""), d: e.d, stroke: colorOf(e.kind), "marker-end": `url(#arrow-${e.kind})` }, svg);
+    if (e.label) el("text", { class: "edge-label", x: e.label[0], y: e.label[1] }, svg).textContent = e.label[2];
+  }
+  for (const [id, n] of Object.entries(DIAGRAM.nodes)) {
+    const g = el("g", { class: "node" }, svg);
+    el("rect", { x: n.x, y: n.y, width: n.w, height: n.h, rx: 8 }, g);
+    const cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+    const [main, sub] = n.label;
+    el("text", { x: cx, y: sub ? cy - 3 : cy + 5, "font-weight": 600 }, g).textContent = main;
+    if (sub) el("text", { class: "sub", x: cx, y: cy + 13 }, g).textContent = sub;
+    nodeEls[id] = g;
+  }
+  numLayer = el("g", {}, svg);
+  $("#legend").innerHTML = Object.entries(DIAGRAM.kinds).map(([k, v]) => `<span style="--c: ${colorOf(k)}">${esc(v.label)}</span>`).join("")
+    + (DIAGRAM.scenarios.some((s) => s.steps.some((st) => st.deny)) ? `<span style="--c: var(--deny)">Refused</span>` : "");
+
+  for (const s of DIAGRAM.scenarios) {
+    for (const step of s.steps) if (!DIAGRAM.edges[step.edge]) console.error(`Scenario "${s.id}": no edge "${step.edge}"`);
+  }
+}
+
+function reset() {
+  svg.classList.remove("playing");
+  numLayer.replaceChildren();
+  for (const [id, path] of Object.entries(edgeEls)) {
+    const kind = DIAGRAM.edges[id].kind;
+    path.classList.remove("on");
+    path.style.strokeDashoffset = "";
+    path.setAttribute("stroke", colorOf(kind));
+    path.setAttribute("marker-end", `url(#arrow-${kind})`);
+  }
+  for (const g of Object.values(nodeEls)) g.classList.remove("on", "denied");
+}
+
+function light(step, index, numbers) {
+  const path = edgeEls[step.edge];
+  if (!path) return;
+  const kind = kindOf(step);
+  path.classList.add("on");
+  path.setAttribute("stroke", colorOf(kind));
+  path.setAttribute("marker-end", `url(#arrow-${kind})`);
+  const [from, to] = step.edge.split("-");
+  nodeEls[from]?.classList.add("on");
+  nodeEls[to]?.classList.add(step.deny ? "denied" : "on");
+  // One number badge per edge, listing every step that uses it.
+  (numbers[step.edge] ||= []).push(index + 1);
+  numLayer.querySelector(`[data-edge="${step.edge}"]`)?.remove();
+  const p = path.getPointAtLength(path.getTotalLength() * (DIAGRAM.edges[step.edge].badgeAt ?? 0.5)); // badgeAt: where along the edge
+  const text = numbers[step.edge].join(",");
+  const g = el("g", { class: "num", "data-edge": step.edge }, numLayer);
+  el("circle", { cx: p.x, cy: p.y, r: 8 + 3.5 * Math.max(0, text.length - 1), fill: colorOf(kind) }, g);
+  el("text", { x: p.x, y: p.y }, g).textContent = text;
+}
+
+// ---------- Timeline: a scenario list becomes segments; renderAt(t) draws the frame for time t ----------
+
+let segments = [], total = 0, looping = false, current = null, shown = -1;
+
+function setTimeline(scenarios, loop) {
+  segments = [];
+  let t = 0;
+  for (const s of scenarios) {
+    const dur = TIMING.intro + s.steps.length * TIMING.step + TIMING.hold;
+    segments.push({ s, start: t, dur });
+    t += dur;
+  }
+  total = t;
+  looping = loop;
+  current = null;
+}
+
+function showScenario(s) {
+  $("#flow-title").textContent = s.title;
+  $("#record-scenario").textContent = s.title;
+  $("#flow-summary").textContent = s.summary || "";
+  $("#flow-note").textContent = s.note || "";
+  $("#steps").innerHTML = s.steps.map((st) =>
+    `<li class="${st.deny ? "deny" : ""}" data-edge="${esc(st.edge)}" style="--c: ${colorOf(kindOf(st))}"><span class="kind">${esc(labelOf(st))}</span>${esc(st.text)}</li>`).join("");
+  for (const li of document.querySelectorAll("#steps li")) {
+    li.onmouseenter = () => edgeEls[li.dataset.edge]?.classList.add("focus");
+    li.onmouseleave = () => edgeEls[li.dataset.edge]?.classList.remove("focus");
+  }
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.id === s.id || (b.dataset.id === "all" && looping));
+}
+
+function showSteps(s, n) {
+  reset();
+  if (n > 0) svg.classList.add("playing");
+  const numbers = {};
+  s.steps.slice(0, n).forEach((st, i) => light(st, i, numbers));
+  document.querySelectorAll("#steps li").forEach((li, i) => {
+    li.classList.toggle("shown", i < n);
+    li.classList.toggle("current", i === n - 1);
+  });
+  const cap = $("#caption"), st = s.steps[n - 1];
+  cap.classList.toggle("deny", !!st?.deny);
+  cap.style.setProperty("--c", st ? colorOf(kindOf(st)) : "var(--accent)");
+  $("#caption .num-badge").textContent = st ? n : "";
+  $("#caption .kind").textContent = st ? labelOf(st) : "";
+  $("#caption .text").textContent = st ? st.text : s.summary || s.title;
+}
+
+function renderAt(t) {
+  if (!segments.length) return;
+  if (looping && total) t %= total;
+  const seg = segments.find((x) => t < x.start + x.dur) || segments[segments.length - 1];
+  if (seg.s !== current) { current = seg.s; shown = -1; showScenario(seg.s); }
+  const n = Math.max(0, Math.min(seg.s.steps.length, Math.floor((t - seg.start - TIMING.intro) / TIMING.step) + 1));
+  if (n !== shown) { shown = n; showSteps(seg.s, n); }
+  const offset = -((t / 1000) * 30) % 28; // the dashes flow along each lit edge
+  for (const p of svg.querySelectorAll(".edge.on")) p.style.strokeDashoffset = offset;
+}
+
+// ---------- Live playback ----------
+
+let startedAt = 0, raf = 0;
+function play(id) {
+  const list = id === "all" ? DIAGRAM.scenarios : DIAGRAM.scenarios.filter((s) => s.id === id);
+  if (!list.length) return;
+  setTimeline(list, id === "all");
+  startedAt = performance.now();
+  cancelAnimationFrame(raf);
+  const tick = (now) => { renderAt(now - startedAt); raf = requestAnimationFrame(tick); };
+  raf = requestAnimationFrame(tick);
+}
+
+draw();
+const wanted = (params.get("scenario") || "").split(",").filter(Boolean);
+if (RECORD) {
+  document.body.classList.add("record");
+  setTimeline(wanted.length ? DIAGRAM.scenarios.filter((s) => wanted.includes(s.id)) : DIAGRAM.scenarios, false);
+  renderAt(0);
+} else {
+  $("#nav").innerHTML = DIAGRAM.scenarios.map((s) => `<button data-id="${esc(s.id)}">${esc(s.title)}</button>`).join("")
+    + (DIAGRAM.scenarios.length > 1 ? `<button data-id="all">Play all</button>` : "");
+  for (const b of document.querySelectorAll("nav button")) b.onclick = () => play(b.dataset.id);
+  play(wanted[0] && DIAGRAM.scenarios.some((s) => s.id === wanted[0]) ? wanted[0] : DIAGRAM.scenarios[0].id);
+}
+
+window.flowDiagram = {
+  ready: true,
+  play,
+  renderAt: (t) => { cancelAnimationFrame(raf); renderAt(t); },
+  recordLength: () => total,
+};
+</script>
+</body>
+</html>

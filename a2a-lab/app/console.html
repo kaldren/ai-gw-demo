@@ -196,8 +196,8 @@ const ZONES = [
 const NODES = {
   you: { x: 10, y: 70, w: 80, h: 56, label: ["You", "browser"] },
   console: { x: 130, y: 70, w: 140, h: 56, label: ["Test console", "external ingress"] },
-  concierge: { x: 345, y: 70, w: 150, h: 56, label: ["Concierge agent", "4 agent identities"] },
-  orders: { x: 565, y: 70, w: 150, h: 56, label: ["Orders agent", "Orders.Read / .Write"] },
+  concierge: { x: 345, y: 70, w: 150, h: 56, label: ["Concierge agent", "acts as 4 agent IDs"] },
+  orders: { x: 565, y: 70, w: 150, h: 56, label: ["Orders agent", "agent ID orders-agent"] },
   mcp: { x: 805, y: 70, w: 150, h: 56, label: ["Shop MCP server", "7 tools, needs key"] },
   cosmos: { x: 1015, y: 70, w: 135, h: 56, label: ["Cosmos DB", "MCP server only"] },
   policy: { x: 305, y: 245, w: 150, h: 50, label: ["MCP: policy-tools", "2 tools allowed"] },
@@ -205,7 +205,7 @@ const NODES = {
   otools: { x: 650, y: 245, w: 178, h: 50, label: ["MCP: orders-tools", "2 read tools"] },
   owrite: { x: 650, y: 345, w: 178, h: 50, label: ["MCP: orders-write-tools", "3 write tools"] },
   foundry: { x: 470, y: 440, w: 150, h: 50, label: ["Foundry", "gpt-5-mini"] },
-  entra: { x: 15, y: 235, w: 165, h: 56, label: ["Microsoft Entra ID", "agent identities"] },
+  entra: { x: 15, y: 235, w: 165, h: 56, label: ["Entra Agent ID", "5 agent identities"] },
 };
 // Edge ids are "<from>-<to>", matching the steps that the server sends.
 const EDGES = {
